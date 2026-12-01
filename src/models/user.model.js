@@ -56,8 +56,26 @@ const userSchema = new mongoose.Schema(
       trim: true,
     },
     publishedUrl: String,
+
     isPublished: { type: Boolean, default: false },
+
     publishedAt: Date,
+
+    resetPasswordOtpHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    resetPasswordOtpExpires: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+    resetPasswordVerified: {
+      type: Boolean,
+      default: false,
+      select: false,
+    },
   },
   { timestamps: true },
 );

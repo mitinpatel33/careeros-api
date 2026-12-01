@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const { PROFESSIONS, EXTRA_STEPS } = require("../config/profileSteps");
 const { Schema } = mongoose;
 
 const OPTIONS = { timestamps: true, versionKey: false };
@@ -81,6 +82,16 @@ module.exports.ProfileSetting = mongoose.model(
   singleSchema({
     isPublished: { type: Boolean, default: false },
     completionPercentage: { type: Number, default: 0 },
+    // profession-wise profile: chosen profession + the optional steps the user kept.
+    // `undefined` defaults => "never chosen" (legacy profile) is distinguishable from "chose none".
+    profession: {
+      type: String,
+      enum: Object.keys(PROFESSIONS),
+      default: undefined,
+    },
+    selectedSteps: { type: [String], default: undefined },
+    // resume theme chosen on the Template step; the public live resume renders with it
+    templateId: { type: String, trim: true, match: /^[a-z0-9-]{1,40}$/ },
   }),
 );
 
@@ -163,3 +174,31 @@ module.exports.ProfileLanguage = mongoose.model(
     },
   }),
 );
+
+/* ------------------ profession-specific sections (generated) ------------------ */
+const FIELD_BUILDERS = {
+  string: ({ required }) => ({ ...str, ...(required && { required: true }) }),
+  number: () => Number,
+  date: () => Date,
+  boolean: () => ({ type: Boolean, default: false }),
+};
+
+const buildFields = (fields) =>
+  Object.fromEntries(fields.map((f) => [f.name, FIELD_BUILDERS[f.type](f)]));
+
+const modelName = (key) => `candidate${key[0].toUpperCase()}${key.slice(1)}`;
+
+const EXTRA_SINGLE_MODELS = {};
+const EXTRA_LIST_MODELS = {};
+
+for (const [key, { kind, fields }] of Object.entries(EXTRA_STEPS)) {
+  const isSingle = kind === "single";
+  const model = mongoose.model(
+    modelName(key),
+    (isSingle ? singleSchema : listSchema)(buildFields(fields)),
+  );
+  (isSingle ? EXTRA_SINGLE_MODELS : EXTRA_LIST_MODELS)[key] = model;
+}
+
+module.exports.EXTRA_SINGLE_MODELS = EXTRA_SINGLE_MODELS;
+module.exports.EXTRA_LIST_MODELS = EXTRA_LIST_MODELS;

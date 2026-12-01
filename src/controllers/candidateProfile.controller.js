@@ -12,6 +12,8 @@ const {
   ProfileSocialInfo,
   ProfileSummary,
   ProfileSetting,
+  EXTRA_SINGLE_MODELS,
+  EXTRA_LIST_MODELS,
 } = require("../models/candidate-profile.model.js");
 const { User } = require("../models/user.model.js");
 const {
@@ -20,7 +22,14 @@ const {
 } = require("../services/resumeParser.service.js");
 const { successResponse } = require("../utils/apiResponse.js");
 const { asyncHandler } = require("../utils/asyncHandler");
-const { appError } = require("../utils/appError"); // was missing -> 404s crashed as 500
+const { appError } = require("../utils/appError");
+const {
+  stepWeight,
+  resolveDataSteps,
+  sanitizeSelection,
+  DATE_FIELD_NAMES,
+  PROFESSIONS,
+} = require("../config/profileSteps.js");
 
 const singleSectionModels = {
   personal: ProfilePersonalInfo,
@@ -28,6 +37,7 @@ const singleSectionModels = {
   contact: ProfileContactInfo,
   social: ProfileSocialInfo,
   settings: ProfileSetting,
+  ...EXTRA_SINGLE_MODELS, // medicalRegistration, barCouncil, caMembership, cmaMembership
 };
 
 const collectionSectionModels = {
@@ -38,48 +48,82 @@ const collectionSectionModels = {
   certificates: ProfileCertificate,
   achievements: ProfileAchievement,
   languages: ProfileLanguage,
+  ...EXTRA_LIST_MODELS, // specializations, research, articleship, ...
 };
 
 const ALL_MODELS = { ...singleSectionModels, ...collectionSectionModels };
 const LIST_SORT = { displayOrder: 1, createdAt: -1 }; // matches the compound index
+
+// exported so the router can register one route set per section from these keys
+exports.SINGLE_SECTIONS = Object.keys(singleSectionModels);
+exports.COLLECTION_SECTIONS = Object.keys(collectionSectionModels);
 
 /* ------------------------------ helpers ------------------------------ */
 // never let the client overwrite ownership / system fields
 const clean = ({ _id, userId, createdAt, updatedAt, __v, ...rest } = {}) =>
   rest;
 
+// "settings" is a whitelist: profession goes through PUT /profession and publish state
+// through /publish and /unpublish, so only the template can be written here
+const sanitizeBody = (section, body) => {
+  const data = clean(body);
+  if (section !== "settings") return data;
+  return data.templateId ? { templateId: data.templateId } : {};
+};
+
 const assertId = (id, section) => {
   if (!mongoose.isValidObjectId(id))
     throw appError(`${section} record not found.`, 404);
 };
 
-/**
- * Replace a user's list in ONE round trip (ordered bulkWrite: deleteMany, then inserts).
- * Mongoose validates/casts every insert before anything is sent, so invalid input
- * can no longer wipe the old data (the old deleteMany -> insertMany could).
- */
-const replaceCollection = async (Model, userId, items) => {
-  const now = new Date();
-  const docs = items.map((item, i) => ({
-    ...clean(item),
-    _id: new mongoose.Types.ObjectId(),
-    userId,
-    displayOrder: i, // keep the order the user submitted
-    createdAt: now,
-    updatedAt: now,
-  }));
+const readSection = (key, userId) =>
+  singleSectionModels[key]
+    ? singleSectionModels[key].findOne({ userId }).lean()
+    : collectionSectionModels[key].find({ userId }).sort(LIST_SORT).lean();
 
+// one indexed read (userId unique index)
+const getUserSetting = (userId) =>
+  ProfileSetting.findOne({ userId })
+    .select("profession selectedSteps templateId isPublished")
+    .lean();
+
+/**
+ * Replacing a list = build -> validate -> write.
+ * Validation is in memory and happens BEFORE the delete, so one bad record can never
+ * wipe the data that is already saved.
+ */
+const buildDocs = async (Model, userId, items) => {
+  const now = new Date();
+  const docs = items.map(
+    (item, i) =>
+      new Model({
+        ...clean(item),
+        _id: new mongoose.Types.ObjectId(),
+        userId,
+        displayOrder: i, // keep the order the user submitted
+        createdAt: now,
+        updatedAt: now,
+      }),
+  );
+  await Promise.all(docs.map((doc) => doc.validate()));
+  return docs.map((doc) => doc.toObject());
+};
+
+// one round trip (ordered bulkWrite: deleteMany, then inserts)
+const writeDocs = async (Model, userId, docs) => {
   if (!docs.length) {
     await Model.deleteMany({ userId });
     return [];
   }
-
   await Model.bulkWrite([
     { deleteMany: { filter: { userId } } },
     ...docs.map((document) => ({ insertOne: { document } })),
   ]);
   return docs;
 };
+
+const replaceCollection = async (Model, userId, items) =>
+  writeDocs(Model, userId, await buildDocs(Model, userId, items));
 
 const RESERVED_SLUGS = new Set([
   "admin",
@@ -92,14 +136,51 @@ const RESERVED_SLUGS = new Set([
   "signup",
 ]);
 
-const slugError = (slug, { checkReserved = true } = {}) => {
+const normalizeSlug = (slug) =>
+  String(slug ?? "")
+    .trim()
+    .toLowerCase();
+
+const slugError = (slug) => {
   if (!slug || slug.length < 3 || slug.length > 30)
     return "Slug must be 3-30 characters.";
   if (!/^[a-z0-9-]+$/.test(slug))
     return "Only lowercase letters, numbers, and hyphens.";
-  if (checkReserved && RESERVED_SLUGS.has(slug)) return "This URL is reserved.";
+  if (RESERVED_SLUGS.has(slug)) return "This URL is reserved.";
   return null;
 };
+
+/* ------------------------------ profession ------------------------------ */
+// GET /candidate/profile/profession
+exports.getProfessionSetup = asyncHandler(async (req, res) => {
+  const setting = await getUserSetting(req.user._id);
+  const profession = setting?.profession ?? null;
+  return successResponse(res, "Profession fetched successfully.", {
+    profession,
+    selectedSteps: profession
+      ? sanitizeSelection(profession, setting.selectedSteps)
+      : null,
+  });
+});
+
+// PUT /candidate/profile/profession  { profession, selectedSteps? }
+// Deselecting a step only hides it - the saved data is kept, so re-selecting restores it.
+exports.saveProfessionSetup = asyncHandler(async (req, res) => {
+  const { profession, selectedSteps } = req.body ?? {};
+  if (!PROFESSIONS[profession]) throw appError("Invalid profession.", 400);
+
+  const steps = sanitizeSelection(profession, selectedSteps);
+  await ProfileSetting.updateOne(
+    { userId: req.user._id },
+    { $set: { profession, selectedSteps: steps } },
+    { upsert: true, runValidators: true, setDefaultsOnInsert: true },
+  );
+
+  return successResponse(res, "Profession saved successfully.", {
+    profession,
+    selectedSteps: steps,
+  });
+});
 
 /* --------------------------- single sections --------------------------- */
 exports.getSingleSection = (section) =>
@@ -115,7 +196,7 @@ exports.saveSingleSection = (section) =>
     const data = await singleSectionModels[section]
       .findOneAndUpdate(
         { userId: req.user._id },
-        { $set: { ...clean(req.body), userId: req.user._id } },
+        { $set: { ...sanitizeBody(section, req.body), userId: req.user._id } },
         {
           returnDocument: "after",
           upsert: true,
@@ -189,85 +270,67 @@ exports.deleteCollection = (section) =>
   });
 
 /* ------------------------------ completion ------------------------------ */
-const COMPLETION_STEPS = [
-  ["personal", ProfilePersonalInfo, 10],
-  ["summary", ProfileSummary, 10],
-  ["contact", ProfileContactInfo, 10],
-  ["social", ProfileSocialInfo, 5],
-  ["skills", ProfileSkill, 15],
-  ["educations", ProfileEducation, 15],
-  ["experiences", ProfileExperience, 15],
-  ["projects", ProfileProject, 10],
-  ["certificates", ProfileCertificate, 5],
-  ["achievements", ProfileAchievement, 2.5],
-  ["languages", ProfileLanguage, 2.5],
-];
-
+// Weighted over the steps THIS user actually has (common + chosen), so a doctor
+// who skips "projects" is not penalised and can still reach 100%.
 exports.getCompletion = asyncHandler(async (req, res) => {
   const userId = req.user._id;
-  // exists() is index-only (userId prefix), all 11 run in parallel
+  const steps = resolveDataSteps(await getUserSetting(userId));
+
+  // exists() is index-only (userId prefix); all checks run in parallel
   const found = await Promise.all(
-    COMPLETION_STEPS.map(([, Model]) => Model.exists({ userId })),
+    steps.map((key) => ALL_MODELS[key].exists({ userId })),
   );
 
   const completedSteps = [];
-  let completionPercentage = 0;
-  COMPLETION_STEPS.forEach(([step, , weight], i) => {
+  let total = 0;
+  let done = 0;
+  steps.forEach((key, i) => {
+    const weight = stepWeight(key);
+    total += weight;
     if (found[i]) {
-      completedSteps.push(step);
-      completionPercentage += weight;
+      done += weight;
+      completedSteps.push(key);
     }
   });
 
   return successResponse(res, "Completion fetched successfully.", {
-    completionPercentage,
+    completionPercentage: total ? Math.round((done / total) * 100) : 0,
     completedSteps,
   });
 });
 
 /* ---------------------- full profile (used by public page) ---------------------- */
 exports.fetchFullProfileByUserId = async (userId) => {
-  const list = (Model) => Model.find({ userId }).sort(LIST_SORT).lean();
-  const one = (Model) => Model.findOne({ userId }).lean();
+  const setting = await getUserSetting(userId);
+  const steps = resolveDataSteps(setting);
 
-  const [
-    personal,
-    summary,
-    education,
-    experience,
-    skills,
-    projects,
-    certificates,
-    achievements,
-    languages,
-    social,
-    contact,
-  ] = await Promise.all([
-    one(ProfilePersonalInfo),
-    one(ProfileSummary),
-    list(ProfileEducation),
-    list(ProfileExperience),
-    list(ProfileSkill),
-    list(ProfileProject),
-    list(ProfileCertificate),
-    list(ProfileAchievement),
-    list(ProfileLanguage),
-    one(ProfileSocialInfo),
-    one(ProfileContactInfo),
-  ]);
+  const entries = await Promise.all(
+    steps.map(async (key) => [key, await readSection(key, userId)]),
+  );
+  const byKey = Object.fromEntries(entries);
+
+  // profession-specific sections, keyed by step key
+  const extras = {};
+  for (const key of steps) {
+    if (EXTRA_SINGLE_MODELS[key] || EXTRA_LIST_MODELS[key])
+      extras[key] = byKey[key];
+  }
 
   return {
-    personal,
-    summary,
-    education,
-    experience,
-    skills,
-    projects,
-    certificates,
-    achievements,
-    languages,
-    social,
-    contact,
+    profession: setting?.profession ?? null,
+    templateId: setting?.templateId ?? null,
+    personal: byKey.personal ?? null,
+    summary: byKey.summary ?? null,
+    education: byKey.educations ?? [],
+    experience: byKey.experiences ?? [],
+    skills: byKey.skills ?? [],
+    projects: byKey.projects ?? [],
+    certificates: byKey.certificates ?? [],
+    achievements: byKey.achievements ?? [],
+    languages: byKey.languages ?? [],
+    social: byKey.social ?? null,
+    contact: byKey.contact ?? null,
+    extras,
   };
 };
 
@@ -291,47 +354,66 @@ const syncSetting = (userId, isPublished) =>
 
 /* --------------------------------- slug --------------------------------- */
 exports.checkSlug = asyncHandler(async (req, res) => {
-  const { slug } = req.query;
+  const slug = normalizeSlug(req.query.slug);
   const error = slugError(slug);
   if (error) return res.status(400).json({ success: false, message: error });
 
-  const taken = await User.exists({ profileSlug: slug }); // index-only, no document fetch
+  // the user's own current slug still counts as available
+  const taken = await User.exists({
+    profileSlug: slug,
+    _id: { $ne: req.user._id },
+  });
   res.json({ available: !taken });
 });
 
 exports.publishProfile = asyncHandler(async (req, res) => {
-  const { slug } = req.body;
+  const slug = normalizeSlug(req.body?.slug);
   const userId = req.user._id;
 
-  const error = slugError(slug, { checkReserved: false });
+  const error = slugError(slug);
   if (error) return res.status(400).json({ success: false, message: error });
 
-  const taken = await User.exists({ profileSlug: slug, _id: { $ne: userId } });
-  if (taken) return res.status(400).json({ success: false, message: "This URL is already taken." });
+  // never publish an empty page
+  if (!(await ProfilePersonalInfo.exists({ userId }))) {
+    throw appError("Complete the Personal step before publishing.", 400);
+  }
 
   const fullUrl = publicUrl(req, slug);
   const publishedAt = new Date();
 
   try {
-    await Promise.all([
-      User.updateOne(
-        { _id: userId },
-        { $set: { profileSlug: slug, publishedUrl: fullUrl, isPublished: true, publishedAt } },
-      ),
-      syncSetting(userId, true),
-    ]);
+    // the unique index on profileSlug is the "already taken" check (no race, one query less)
+    await User.updateOne(
+      { _id: userId },
+      {
+        $set: {
+          profileSlug: slug,
+          publishedUrl: fullUrl,
+          isPublished: true,
+          publishedAt,
+        },
+      },
+    );
   } catch (e) {
     if (e.code === 11000) {
-      return res.status(400).json({ success: false, message: "This URL is already taken." });
+      return res
+        .status(400)
+        .json({ success: false, message: "This URL is already taken." });
     }
     throw e;
   }
+  await syncSetting(userId, true); // only after the user record succeeded
 
   res.json({
     success: true,
     message: "Resume published!",
     url: fullUrl,
-    data: { profileSlug: slug, publishedUrl: fullUrl, isPublished: true, publishedAt },
+    data: {
+      profileSlug: slug,
+      publishedUrl: fullUrl,
+      isPublished: true,
+      publishedAt,
+    },
   });
 });
 
@@ -365,29 +447,34 @@ exports.getPublishStatus = asyncHandler(async (req, res) => {
 });
 
 /* ------------------------------ all sections ------------------------------ */
+// No `include` -> only the sections this user has (common + chosen + settings).
 exports.getProfileSections = asyncHandler(async (req, res) => {
   const userId = req.user._id;
   const { include } = req.query;
 
-  // only known sections; no `include` -> everything
-  const requested = include
-    ? [
-        ...new Set(
-          String(include)
-            .split(",")
-            .map((s) => s.trim()),
-        ),
-      ].filter((k) => ALL_MODELS[k])
-    : Object.keys(ALL_MODELS);
+  let requested;
+  let setting; // already loaded when there is no `include`, so don't read it twice
+
+  if (include) {
+    requested = [
+      ...new Set(
+        String(include)
+          .split(",")
+          .map((s) => s.trim()),
+      ),
+    ].filter((k) => ALL_MODELS[k]);
+  } else {
+    setting = (await getUserSetting(userId)) ?? null;
+    requested = [...resolveDataSteps(setting), "settings"];
+  }
 
   const entries = await Promise.all(
-    requested.map(async (key) => {
-      const Model = ALL_MODELS[key];
-      const data = singleSectionModels[key]
-        ? await Model.findOne({ userId }).lean()
-        : await Model.find({ userId }).sort(LIST_SORT).lean();
-      return [key, data];
-    }),
+    requested.map(async (key) => [
+      key,
+      key === "settings" && setting !== undefined
+        ? setting
+        : await readSection(key, userId),
+    ]),
   );
 
   return successResponse(
@@ -424,21 +511,13 @@ function safeParseDate(val) {
   return isNaN(parsed.getTime()) ? null : parsed;
 }
 
-const DATE_KEYS = new Set([
-  "dateOfBirth",
-  "startDate",
-  "endDate",
-  "issuedDate",
-  "achievementDate",
-]);
-
 function normalizePayloadDates(data) {
   if (!data || typeof data !== "object") return data;
   if (Array.isArray(data)) return data.map(normalizePayloadDates);
 
   const result = { ...data };
   for (const key of Object.keys(result)) {
-    if (DATE_KEYS.has(key)) result[key] = safeParseDate(result[key]);
+    if (DATE_FIELD_NAMES.has(key)) result[key] = safeParseDate(result[key]);
     else if (result[key] && typeof result[key] === "object")
       result[key] = normalizePayloadDates(result[key]);
   }
@@ -449,22 +528,36 @@ exports.bulkSaveProfile = asyncHandler(async (req, res) => {
   const userId = req.user._id;
   const payload = normalizePayloadDates(req.body) || {};
 
-  const singleOps = Object.entries(singleSectionModels)
-    .filter(([key]) => payload[key] && Object.keys(payload[key]).length > 0)
-    .map(([key, Model]) =>
+  // 1) validate every list first, so a bad record stops the import before anything changes.
+  //    Empty lists are skipped: a resume without "projects" must not delete saved projects.
+  const lists = await Promise.all(
+    Object.entries(collectionSectionModels)
+      .filter(([key]) => Array.isArray(payload[key]) && payload[key].length > 0)
+      .map(async ([key, Model]) => [
+        Model,
+        await buildDocs(Model, userId, payload[key]),
+      ]),
+  );
+
+  const singles = Object.entries(singleSectionModels)
+    .map(([key, Model]) => [
+      Model,
+      payload[key] ? sanitizeBody(key, payload[key]) : {},
+    ])
+    .filter(([, data]) => Object.keys(data).length > 0);
+
+  // 2) write
+  await Promise.all([
+    ...singles.map(([Model, data]) =>
       // updateOne: nothing to hydrate or return, the response doesn't use it
       Model.updateOne(
         { userId },
-        { $set: { ...clean(payload[key]), userId } },
+        { $set: { ...data, userId } },
         { upsert: true, runValidators: true, setDefaultsOnInsert: true },
       ),
-    );
-
-  const listOps = Object.entries(collectionSectionModels)
-    .filter(([key]) => Array.isArray(payload[key]))
-    .map(([key, Model]) => replaceCollection(Model, userId, payload[key]));
-
-  await Promise.all([...singleOps, ...listOps]);
+    ),
+    ...lists.map(([Model, docs]) => writeDocs(Model, userId, docs)),
+  ]);
 
   return successResponse(
     res,

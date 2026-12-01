@@ -9,6 +9,8 @@ const { successResponse } = require("../utils/apiResponse");
 const { verifyGoogle, verifyFacebook } = require("../utils/socialAuth");
 
 const BCRYPT_ROUNDS = 10;
+// roles a visitor may pick for themselves
+const SIGNUP_ROLES = ["Candidate", "Company"];
 const SESSION_FIELDS = "firstName lastName email role isActive";
 // compared against when the email doesn't exist, so timing doesn't reveal valid emails
 const DUMMY_HASH = bcrypt.hashSync("dummy-password", BCRYPT_ROUNDS);
@@ -62,6 +64,15 @@ exports.signup = asyncHandler(async (req, res) => {
   if (!firstName || !lastName || !email || !password || !registrationType) {
     throw appError("Required fields are missing.", 400);
   }
+  if (!SIGNUP_ROLES.includes(registrationType)) {
+    throw appError("Invalid registration type.", 400);
+  }
+  if (typeof email !== "string" || typeof password !== "string") {
+    throw appError("Invalid email or password.", 400);
+  }
+  if (password.length < 6) {
+    throw appError("Password must be at least 6 characters.", 400);
+  }
 
   const normalizedEmail = email.toLowerCase().trim();
 
@@ -87,6 +98,10 @@ exports.signup = asyncHandler(async (req, res) => {
     role: registrationType,
     isActive: true,
     refreshToken,
+  }).catch((error) => {
+    // two signups with the same email at once: the unique index rejects the second
+    if (error.code === 11000) throw appError("Email already exists.", 400);
+    throw error;
   });
 
   setRefreshCookie(res, refreshToken);

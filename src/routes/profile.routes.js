@@ -1,19 +1,17 @@
 const express = require("express");
-
-const { protect, authorize } = require("../middlewares/auth.middleware");
-
-const { ROLES } = require("../constants/roles");
-
 const multer = require("multer");
-
+const { protect, authorize } = require("../middlewares/auth.middleware");
+const { ROLES } = require("../constants/roles");
 const {
+  SINGLE_SECTIONS,
+  COLLECTION_SECTIONS,
+  getProfessionSetup,
+  saveProfessionSetup,
   getCompletion,
   publishProfile,
-
   getSingleSection,
   saveSingleSection,
   deleteSingleSection,
-
   getCollection,
   getCollectionById,
   saveCollection,
@@ -27,9 +25,10 @@ const {
 } = require("../controllers/candidateProfile.controller");
 
 const router = express.Router();
+
 router.use(protect, authorize(ROLES.CANDIDATE));
 
-// Memory Storage for fastest processing (Zero local disk I/O latency)
+// Memory storage for zero local disk I/O latency
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024 }, // 10 MB limit
@@ -50,11 +49,6 @@ const upload = multer({
     }
   },
 });
-
-router.use(protect);
-router.use(authorize(ROLES.CANDIDATE));
-
-const singleSections = ["personal", "summary", "contact", "social", "settings"];
 
 /**
  * @swagger
@@ -107,10 +101,8 @@ router.post("/bulk-save", bulkSaveProfile);
  *     summary: Get profile completion percentage
  *     tags:
  *       - Profile
- *
  *     security:
  *       - bearerAuth: []
- *
  *     responses:
  *       200:
  *         description: Completion score
@@ -125,10 +117,8 @@ router.post("/bulk-save", bulkSaveProfile);
  *                 completion:
  *                   type: number
  *                   example: 75
- *
  *       401:
  *         description: Unauthorized
- *
  *       403:
  *         description: Candidate role required
  */
@@ -141,10 +131,8 @@ router.get("/completion", getCompletion);
  *     summary: Check profile slug availability
  *     tags:
  *       - Profile
- *
  *     security:
  *       - bearerAuth: []
- *
  *     parameters:
  *       - name: slug
  *         in: query
@@ -153,7 +141,6 @@ router.get("/completion", getCompletion);
  *         schema:
  *           type: string
  *         example: mitin-patel
- *
  *     responses:
  *       200:
  *         description: Availability result
@@ -161,7 +148,6 @@ router.get("/completion", getCompletion);
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/CheckSlugResponse'
- *
  *       401:
  *         description: Unauthorized
  */
@@ -174,17 +160,14 @@ router.get("/check-slug", checkSlug);
  *     summary: Publish or unpublish profile
  *     tags:
  *       - Profile
- *
  *     security:
  *       - bearerAuth: []
- *
  *     requestBody:
  *       required: true
  *       content:
  *         application/json:
  *           schema:
  *             $ref: '#/components/schemas/PublishRequest'
- *
  *     responses:
  *       200:
  *         description: Profile publication status updated
@@ -192,14 +175,14 @@ router.get("/check-slug", checkSlug);
  *           application/json:
  *             schema:
  *               $ref: '#/components/schemas/PublishResponse'
- *
  *       401:
  *         description: Unauthorized
- *
  *       403:
  *         description: Candidate role required
  */
 router.post("/publish", publishProfile);
+router.post("/unpublish", unpublishProfile);
+router.get("/published-url", getPublishStatus);
 
 /**
  * @swagger
@@ -218,60 +201,34 @@ router.post("/publish", publishProfile);
  */
 router.get("/sections", getProfileSections);
 
-singleSections.forEach((section) => {
-  // Get Section
-  router.get(`/${section}`, getSingleSection(section));
+// Profession and selected steps setup (registered before dynamic /:section routes)
+router.route("/profession").get(getProfessionSetup).put(saveProfessionSetup);
 
-  // Create / Update Section
-  router.post(
-    `/${section}`,
-    // validateRequest(personalInfo),
-    saveSingleSection(section),
-  );
+// Single sections (includes EXTRA_SINGLE_MODELS via SINGLE_SECTIONS)
+for (const section of SINGLE_SECTIONS) {
+  const route = router
+    .route(`/${section}`)
+    .get(getSingleSection(section))
+    .post(saveSingleSection(section))
+    .put(saveSingleSection(section));
 
-  // Support PUT also
-  router.put(
-    `/${section}`,
-    // validateRequest(personalInfo),
-    saveSingleSection(section),
-  );
+  // deleting "settings" would wipe the profession, template and publish flag
+  if (section !== "settings") route.delete(deleteSingleSection(section));
+}
 
-  // Delete Section
-  router.delete(`/${section}`, deleteSingleSection(section));
-});
+// Collection sections (includes EXTRA_LIST_MODELS via COLLECTION_SECTIONS)
+for (const section of COLLECTION_SECTIONS) {
+  router
+    .route(`/${section}`)
+    .get(getCollection(section))
+    .post(saveCollection(section))
+    .put(saveCollection(section));
 
-// ===============================
-// Collection Sections
-// ===============================
-
-const collectionSections = [
-  "skills",
-  "educations",
-  "experiences",
-  "projects",
-  "certificates",
-  "achievements",
-  "languages",
-];
-
-collectionSections.forEach((section) => {
-  // Get All
-  router.get(`/${section}`, getCollection(section));
-
-  // Get By Id
-  router.get(`/${section}/:id`, getCollectionById(section));
-
-  // Create
-  router.post(`/${section}`, saveCollection(section));
-
-  // Update
-  router.put(`/${section}/:id`, saveCollection(section));
-
-  // Delete
-  router.delete(`/${section}/:id`, deleteCollection(section));
-});
-
-router.get("/published-url", getPublishStatus);
-router.post("/unpublish", unpublishProfile);
+  router
+    .route(`/${section}/:id`)
+    .get(getCollectionById(section))
+    .put(saveCollection(section))
+    .delete(deleteCollection(section));
+}
 
 module.exports = router;

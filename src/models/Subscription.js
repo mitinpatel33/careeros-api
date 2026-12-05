@@ -12,6 +12,7 @@ const subscriptionSchema = new mongoose.Schema(
     billing: { type: String, enum: ["monthly", "yearly"] },
     status: { type: String, enum: ["active", "expired"], default: "active" },
     expiresAt: Date,
+    appliedOrders: { type: [String], default: [] }, // List of orderIds that have been applied to this subscription
   },
   { timestamps: true },
 );

@@ -23,7 +23,6 @@ const {
   getPublishStatus,
   unpublishProfile,
 } = require("../controllers/candidateProfile.controller");
-
 const { requireTemplateAccess } = require("../middlewares/plan.middleware");
 
 const router = express.Router();

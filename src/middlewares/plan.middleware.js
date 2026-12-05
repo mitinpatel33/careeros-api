@@ -1,33 +1,39 @@
 const Subscription = require("../models/Subscription");
 const { PLANS } = require("../config/plans");
 const { tierOf } = require("../config/templates");
+const { errorResponse } = require("../utils/apiResponse");
 
 exports.requireTemplateAccess = async (req, res, next) => {
   try {
     const templateId = req.body?.templateId || req.params?.templateId;
     if (typeof templateId !== "string" || !templateId) {
-      return res
-        .status(400)
-        .json({
-          success: false,
-          code: "TEMPLATE_REQUIRED",
-          message: "templateId is required",
-        });
+      return errorResponse(res, "templateId is required", 400, [
+        { code: "TEMPLATE_REQUIRED" },
+      ]);
     }
 
     const required = tierOf(templateId);
     const sub = await Subscription.effective(req.user.id);
 
     if (PLANS[sub.plan].rank < PLANS[required].rank) {
-      return res.status(403).json({
-        success: false,
-        code: "PLAN_REQUIRED",
-        message: `This template needs the ${PLANS[required].name} plan`,
-        data: { requiredPlan: required, currentPlan: sub.plan },
-      });
+      return errorResponse(
+        res,
+        `This template needs the ${PLANS[required].name} plan`,
+        403,
+        [
+          {
+            code: "PLAN_REQUIRED",
+            requiredPlan: required,
+            currentPlan: sub.plan,
+          },
+        ],
+      );
     }
-    next();
+    return next();
   } catch (err) {
-    next(err);
+    console.error("requireTemplateAccess:", err);
+    return errorResponse(res, "Could not check template access", 500, [
+      { code: "ACCESS_CHECK_ERROR" },
+    ]);
   }
 };

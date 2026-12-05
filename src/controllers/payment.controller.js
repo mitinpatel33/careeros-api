@@ -1,189 +1,138 @@
-const Razorpay = require("razorpay");
 const { Payment } = require("../models/Payment");
 const Subscription = require("../models/Subscription");
-const { BILLING_DAYS, PLANS } = require("../config/plans");
-const { verifyCheckoutSignature } = require("../utils/signature");
+const { PLANS } = require("../config/plans");
+const { verifyCheckoutSignature, verifyWebhookSignature } = require("../utils/signature");
+const { ok, fail } = require("../utils/paymentResponse");
+const service = require("../services/payment.service");
 
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID,
-  key_secret: process.env.RAZORPAY_KEY_SECRET,
-});
+const summary = async (userId) => {
+  const s = await Subscription.effective(userId);
+  return { plan: s.plan, billing: s.billing, status: s.status, expiresAt: s.expiresAt };
+};
 
-const DAY = 24 * 60 * 60 * 1000;
-
-/** Marks the payment paid (once) and extends / starts the subscription. Safe to call twice. */
-const activate = async (orderId, paymentId) => {
-  const payment = await Payment.findOneAndUpdate(
-    { orderId, status: { $ne: "paid" } },
-    {
-      $set: { status: "paid", paymentId, paidAt: new Date() },
-      $unset: { failureReason: "" },
-    },
-    { new: true },
-  );
-  if (!payment) return Payment.findOne({ orderId }); // already processed (verify + webhook race)
-
-  const current = await Subscription.findOne({ user: payment.user });
-  const stillActive =
-    current &&
-    current.expiresAt &&
-    current.expiresAt > new Date() &&
-    current.plan === payment.plan;
-  const start = stillActive ? current.expiresAt : new Date();
-
-  await Subscription.findOneAndUpdate(
-    { user: payment.user },
-    {
-      plan: payment.plan,
-      billing: payment.billing,
-      status: "active",
-      expiresAt: new Date(
-        start.getTime() + BILLING_DAYS[payment.billing] * DAY,
-      ),
-    },
-    { upsert: true, new: true, setDefaultsOnInsert: true },
-  );
-  return payment;
+const respond = async (res, userId, state) => {
+  if (state === "paid") {
+    return ok(res, "PAYMENT_SUCCESS", "Payment successful", { state, ...(await summary(userId)) });
+  }
+  if (state === "failed") return fail(res, 402, "PAYMENT_FAILED", "The payment failed");
+  if (state === "refunded") return fail(res, 409, "PAYMENT_REFUNDED", "This payment was refunded");
+  return ok(res, "PAYMENT_PENDING", "Payment is not confirmed yet", { state: "pending" }, 202);
 };
 
 // POST /api/payments/order   { planId, billing }
 exports.createOrder = async (req, res) => {
   try {
     const { planId, billing } = req.body;
+    if (!["pro", "premium"].includes(planId) || !["monthly", "yearly"].includes(billing)) {
+      return fail(res, 400, "INVALID_PLAN", "Invalid plan or billing cycle");
+    }
     const plan = PLANS[planId];
-    if (
-      !plan ||
-      planId === "free" ||
-      !["monthly", "yearly"].includes(billing)
-    ) {
-      return res.status(400).json({ message: "Invalid plan or billing cycle" });
+    const current = await Subscription.effective(req.user.id);
+    if (PLANS[current.plan].rank > plan.rank) {
+      return fail(res, 409, "PLAN_ALREADY_HIGHER", `You already have ${PLANS[current.plan].name}`);
     }
 
     const amount = plan.price[billing] * 100; // paise
-    const order = await razorpay.orders.create({
+    const order = await service.razorpay().orders.create({
       amount,
       currency: "INR",
-      receipt: `cos_${String(req.user.id).slice(-8)}_${Date.now()}`.slice(
-        0,
-        40,
-      ),
+      receipt: `cos_${String(req.user.id).slice(-8)}_${Date.now()}`.slice(0, 40),
       notes: { userId: String(req.user.id), planId, billing },
     });
+    await Payment.create({ user: req.user.id, orderId: order.id, plan: planId, billing, amount });
 
-    await Payment.create({
-      user: req.user.id,
-      orderId: order.id,
-      plan: planId,
-      billing,
-      amount,
-    });
-
-    res.json({
+    return ok(res, "ORDER_CREATED", "Order created", {
       orderId: order.id,
       amount: order.amount,
       currency: order.currency,
       keyId: process.env.RAZORPAY_KEY_ID,
       description: `Career OS ${plan.name} (${billing})`,
-    });
+    }, 201);
   } catch (err) {
     console.error("createOrder:", err);
-    res
-      .status(500)
-      .json({ message: "Could not start the payment. Please try again." });
+    return fail(res, 502, "ORDER_FAILED", "Could not start the payment. Please try again.");
   }
 };
 
-// POST /api/payments/verify   { razorpay_order_id, razorpay_payment_id, razorpay_signature }
+// POST /api/payments/verify
 exports.verify = async (req, res) => {
   try {
-    const {
-      razorpay_order_id: orderId,
-      razorpay_payment_id: paymentId,
-      razorpay_signature: signature,
-    } = req.body;
-
-    const payment = await Payment.findOne({ orderId, user: req.user.id });
-    if (!payment) return res.status(404).json({ message: "Order not found" });
-
-    const ok = verifyCheckoutSignature({
-      orderId,
-      paymentId,
-      signature,
-      secret: process.env.RAZORPAY_KEY_SECRET,
-    });
-    if (!ok) {
-      if (payment.status !== "paid") {
-        await Payment.updateOne(
-          { _id: payment._id },
-          { status: "failed", failureReason: "Signature mismatch" },
-        );
-      }
-      return res.status(400).json({ message: "Payment verification failed" });
+    const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = req.body;
+    if (![orderId, paymentId, signature].every((v) => typeof v === "string" && v)) {
+      return fail(res, 400, "INVALID_REQUEST", "Missing payment details");
     }
+    const payment = await Payment.findOne({ orderId, user: req.user.id });
+    if (!payment) return fail(res, 404, "ORDER_NOT_FOUND", "Order not found");
 
-    await activate(orderId, paymentId);
-    const sub = await Subscription.effective(req.user.id);
-    res.json({
-      plan: sub.plan,
-      billing: sub.billing,
-      expiresAt: sub.expiresAt,
-    });
+    const valid = verifyCheckoutSignature({ orderId, paymentId, signature, secret: process.env.RAZORPAY_KEY_SECRET });
+    if (!valid) return fail(res, 400, "SIGNATURE_MISMATCH", "Payment verification failed");
+
+    return await respond(res, req.user.id, await service.settle(payment, paymentId));
   } catch (err) {
     console.error("verify:", err);
-    res.status(500).json({ message: "Verification error" });
+    return fail(res, 500, "VERIFY_ERROR", "We could not confirm the payment yet");
   }
 };
 
-// POST /api/payments/webhook  (mounted with express.raw – see app.js)
+// GET /api/payments/status/:orderId
+exports.status = async (req, res) => {
+  try {
+    const payment = await Payment.findOne({ orderId: req.params.orderId, user: req.user.id });
+    if (!payment) return fail(res, 404, "ORDER_NOT_FOUND", "Order not found");
+    return await respond(res, req.user.id, await service.reconcile(payment));
+  } catch (err) {
+    console.error("status:", err);
+    return fail(res, 500, "STATUS_ERROR", "Could not check the payment");
+  }
+};
+
+// POST /api/payments/webhook  (mounted with express.raw in app.js)
 exports.webhook = async (req, res) => {
-  const signature = req.headers["x-razorpay-signature"];
-  const ok = verifyWebhookSignature({
-    rawBody: req.body, // Buffer
-    signature,
+  const valid = verifyWebhookSignature({
+    rawBody: req.body,
+    signature: req.headers["x-razorpay-signature"],
     secret: process.env.RAZORPAY_WEBHOOK_SECRET,
   });
-  if (!ok) return res.status(400).send("Invalid signature");
+  if (!valid) return fail(res, 400, "SIGNATURE_MISMATCH", "Invalid signature");
 
   try {
     const event = JSON.parse(req.body.toString("utf8"));
     const entity = event?.payload?.payment?.entity;
 
-    if (event.event === "payment.captured" && entity?.order_id) {
-      await activate(entity.order_id, entity.id);
+    if (["payment.captured", "order.paid"].includes(event.event) && entity?.order_id) {
+      const payment = await Payment.findOne({ orderId: entity.order_id });
+      if (payment && Number(entity.amount) === payment.amount) {
+        await service.activate(payment.orderId, entity.id);
+      }
     } else if (event.event === "payment.failed" && entity?.order_id) {
       await Payment.updateOne(
         { orderId: entity.order_id, status: "created" },
-        {
-          status: "failed",
-          paymentId: entity.id,
-          failureReason: entity.error_description,
-        },
+        { status: "failed", paymentId: entity.id, failureReason: entity.error_description },
       );
+    } else if (event.event === "refund.processed" && entity?.amount_refunded >= entity?.amount) {
+      await service.revoke(entity.id);
     }
-    res.json({ received: true });
+    return ok(res, "WEBHOOK_RECEIVED", "Received");
   } catch (err) {
     console.error("webhook:", err);
-    res.status(500).send("Webhook error");
+    return fail(res, 500, "WEBHOOK_ERROR", "Webhook error"); // non-2xx makes Razorpay retry
   }
 };
 
 // GET /api/payments/me
 exports.me = async (req, res) => {
-  const [subscription, payments] = await Promise.all([
-    Subscription.effective(req.user.id),
-    Payment.find({ user: req.user.id, status: { $ne: "created" } })
-      .sort({ createdAt: -1 })
-      .limit(10)
-      .select("orderId paymentId plan billing amount status paidAt createdAt")
-      .lean(),
-  ]);
-  res.json({
-    subscription: {
-      plan: subscription.plan,
-      billing: subscription.billing,
-      status: subscription.status,
-      expiresAt: subscription.expiresAt,
-    },
-    payments,
-  });
+  try {
+    const [subscription, payments] = await Promise.all([
+      summary(req.user.id),
+      Payment.find({ user: req.user.id, status: { $ne: "created" } })
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .select("orderId paymentId plan billing amount status paidAt createdAt")
+        .lean(),
+    ]);
+    return ok(res, "SUBSCRIPTION", "Subscription fetched", { subscription, payments });
+  } catch (err) {
+    console.error("me:", err);
+    return fail(res, 500, "FETCH_ERROR", "Could not load your subscription");
+  }
 };

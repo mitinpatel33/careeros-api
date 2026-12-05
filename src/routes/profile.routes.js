@@ -24,6 +24,8 @@ const {
   unpublishProfile,
 } = require("../controllers/candidateProfile.controller");
 
+const { requireTemplateAccess } = require("../middlewares/plan.middleware");
+
 const router = express.Router();
 
 router.use(protect, authorize(ROLES.CANDIDATE));
@@ -92,7 +94,7 @@ router.post("/import-resume", upload.single("file"), importResume);
  *       200:
  *         description: All profile sections saved successfully
  */
-router.post("/bulk-save", bulkSaveProfile);
+router.post("/bulk-save", requireTemplateAccess, bulkSaveProfile);
 
 /**
  * @swagger
@@ -180,7 +182,7 @@ router.get("/check-slug", checkSlug);
  *       403:
  *         description: Candidate role required
  */
-router.post("/publish", publishProfile);
+router.post("/publish", requireTemplateAccess, publishProfile);
 router.post("/unpublish", unpublishProfile);
 router.get("/published-url", getPublishStatus);
 
@@ -203,6 +205,10 @@ router.get("/sections", getProfileSections);
 
 // Profession and selected steps setup (registered before dynamic /:section routes)
 router.route("/profession").get(getProfessionSetup).put(saveProfessionSetup);
+
+// Plan check for the template. Must stay ABOVE the loop below.
+router.post("/settings", requireTemplateAccess);
+router.put("/settings", requireTemplateAccess);
 
 // Single sections (includes EXTRA_SINGLE_MODELS via SINGLE_SECTIONS)
 for (const section of SINGLE_SECTIONS) {

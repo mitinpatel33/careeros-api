@@ -1,3 +1,4 @@
+// src/app.js
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
@@ -18,12 +19,20 @@ const { setupSwagger } = require("../swagger");
 const httpLogger = require("./middlewares/httpLogger.middleware");
 const compression = require("compression");
 const paymentRoutes = require("./routes/payment.routes");
-const { webhook } = require("./controllers/payment.controller");
+const { razorpayWebhook } = require("./controllers/payment.controller"); // FIX: was `webhook`
 
 const app = express();
 
 // Enable proxy trust for Vercel/reverse proxies
 app.set("trust proxy", 1);
+
+app.use("/api/payments", (req, res, next) => {
+  console.log(`[request] ${req.method} ${req.originalUrl}`);
+  res.setTimeout(25000, () =>
+    console.error(`[stuck] ${req.method} ${req.originalUrl}`),
+  );
+  next();
+});
 
 // Ensure MongoDB is connected BEFORE handling any API request
 app.use(async (req, res, next) => {
@@ -41,6 +50,7 @@ const allowedOrigins = [
   "http://localhost:5000",
   "http://127.0.0.1:5173",
   process.env.CLIENT_URL,
+  "https://careeros-ui-pvb6-ashen.vercel.app",
 ];
 
 app.use(
@@ -73,10 +83,11 @@ app.use(
   }),
 );
 
+// Razorpay webhook: must come BEFORE express.json() so the body stays a raw Buffer
 app.post(
   "/api/payments/webhook",
   express.raw({ type: "application/json" }),
-  webhook,
+  razorpayWebhook, // FIX: was `webhook`
 );
 
 app.use(compression());

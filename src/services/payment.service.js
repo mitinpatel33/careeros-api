@@ -1,55 +1,80 @@
+// services/payment.service.js
 const Razorpay = require("razorpay");
 const { Payment } = require("../models/Payment");
 const Subscription = require("../models/Subscription");
 const { PLANS, BILLING_DAYS } = require("../config/plans");
 
 const DAY = 24 * 60 * 60 * 1000;
+const RAZORPAY_TIMEOUT_MS = Number(process.env.RAZORPAY_TIMEOUT_MS || 8000);
+
 let client;
 
-const razorpay = () =>
-  (client ??= new Razorpay({
-    key_id: process.env.RAZORPAY_KEY_ID,
-    key_secret: process.env.RAZORPAY_KEY_SECRET,
-  }));
+const razorpay = () => {
+  if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
+    throw new Error("RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET is not configured");
+  }
+  if (!client) {
+    client = new Razorpay({
+      key_id: process.env.RAZORPAY_KEY_ID,
+      key_secret: process.env.RAZORPAY_KEY_SECRET,
+      headers: {
+        "Content-Type": "application/json",
+      },
+    });
+    // Enforce request timeout on underlying axios/request instance if present
+    if (client.instance?.defaults) {
+      client.instance.defaults.timeout = RAZORPAY_TIMEOUT_MS;
+    }
+  }
+  return client;
+};
+
+/** Helper to race any Razorpay call against a hard timeout */
+const withTimeout = (
+  promise,
+  ms = RAZORPAY_TIMEOUT_MS,
+  label = "Razorpay request",
+) =>
+  Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(
+        () => reject(new Error(`${label} timed out after ${ms}ms`)),
+        ms,
+      ),
+    ),
+  ]);
 
 /** Creates the Razorpay order and its local Payment record. */
 const createOrder = async ({ userId, planId, billing, amount }) => {
-  const order = await razorpay().orders.create({
-    amount,
-    currency: "INR",
-    receipt: `cos_${String(userId).slice(-8)}_${Date.now()}`.slice(0, 40),
-    notes: { userId: String(userId), planId, billing },
-  });
-  await Payment.create({
+  const order = await withTimeout(
+    razorpay().orders.create({
+      amount,
+      currency: "INR",
+      receipt: `cos_${String(userId).slice(-8)}_${Date.now()}`.slice(0, 40),
+      notes: { userId: String(userId), planId, billing },
+    }),
+    RAZORPAY_TIMEOUT_MS,
+    "Razorpay createOrder",
+  );
+
+  const payment = await Payment.create({
     user: userId,
     orderId: order.id,
     plan: planId,
     billing,
     amount,
   });
-  return order;
+
+  return { order, payment };
 };
 
-/** Creates the free subscription document if the user has none. */
-const ensureSubscription = async (user) => {
-  try {
-    await Subscription.updateOne(
-      { user },
-      { $setOnInsert: { user, plan: "free" } },
-      { upsert: true },
-    );
-  } catch (err) {
-    if (err.code !== 11000) throw err; // another request created it first
-  }
-};
-
-/** Extends/starts the subscription exactly once per order (single atomic update). */
+/** Extends/starts the subscription once per order using a single atomic upsert. */
 const applyToSubscription = async (payment) => {
   const { user, plan, billing, orderId } = payment;
-  await ensureSubscription(user);
-
   const now = new Date();
   const length = BILLING_DAYS[billing] * DAY;
+
   const higher = Object.keys(PLANS).filter(
     (id) => PLANS[id].rank > PLANS[plan].rank,
   );
@@ -59,12 +84,13 @@ const applyToSubscription = async (payment) => {
     $cond: [{ $and: [active, { $eq: ["$plan", plan] }] }, "$expiresAt", now],
   };
 
-  const result = await Subscription.collection.updateOne(
+  await Subscription.collection.updateOne(
     { user, appliedOrders: { $ne: orderId } },
     [
       {
         $set: {
-          plan: { $cond: [keepHigher, "$plan", plan] },
+          user: { $ifNull: ["$user", user] },
+          plan: { $cond: [keepHigher, { $ifNull: ["$plan", "free"] }, plan] },
           billing: { $cond: [keepHigher, "$billing", billing] },
           expiresAt: {
             $cond: [keepHigher, "$expiresAt", { $add: [start, length] }],
@@ -73,35 +99,35 @@ const applyToSubscription = async (payment) => {
           appliedOrders: {
             $concatArrays: [{ $ifNull: ["$appliedOrders", []] }, [orderId]],
           },
+          createdAt: { $ifNull: ["$createdAt", now] },
           updatedAt: now,
         },
       },
     ],
+    { upsert: true },
   );
-
-  if (result.modifiedCount) {
-    const sub = await Subscription.effective(user);
-    if (higher.includes(sub.plan)) {
-      console.warn(
-        `Order ${orderId} paid for a lower plan than the active one. Review for refund.`,
-      );
-    }
-  }
 };
 
-/** Safe to call many times (verify, webhook and status check can race or retry). */
+/** Idempotent activation: safe to call from verify, webhook, or status check. */
 const activate = async (orderId, paymentId) => {
   try {
-    await Payment.updateOne(
+    let payment = await Payment.findOneAndUpdate(
       { orderId, status: { $in: ["created", "failed"] } },
       {
         $set: { status: "paid", paymentId, paidAt: new Date() },
         $unset: { failureReason: "" },
       },
+      { new: true },
     );
-    const payment = await Payment.findOne({ orderId });
-    // Runs even if already "paid", so a crash between the two writes heals on retry.
-    if (payment?.status === "paid") await applyToSubscription(payment);
+
+    // If already "paid" (e.g., retry after crash), fetch once to heal subscription
+    if (!payment) {
+      payment = await Payment.findOne({ orderId }).lean();
+    }
+
+    if (payment?.status === "paid") {
+      await applyToSubscription(payment);
+    }
     return payment;
   } catch (err) {
     console.error(
@@ -112,62 +138,86 @@ const activate = async (orderId, paymentId) => {
   }
 };
 
-/** Captures an authorized payment, tolerating a parallel auto-capture. */
+/** Captures an authorized payment, tolerating parallel auto-capture. */
 const capture = async (payment, paymentId) => {
   try {
-    return await razorpay().payments.capture(
-      paymentId,
-      payment.amount,
-      payment.currency,
+    return await withTimeout(
+      razorpay().payments.capture(paymentId, payment.amount, payment.currency),
+      RAZORPAY_TIMEOUT_MS,
+      "Razorpay capture",
     );
   } catch (err) {
-    const latest = await razorpay().payments.fetch(paymentId);
-    if (latest.status !== "captured")
+    const latest = await withTimeout(
+      razorpay().payments.fetch(paymentId),
+      RAZORPAY_TIMEOUT_MS,
+      "Razorpay fetch after capture",
+    );
+    if (latest.status !== "captured") {
       console.error(`capture failed (payment ${paymentId}):`, err);
+    }
     return latest;
   }
 };
 
-/** Asks Razorpay for the real state of a payment. Returns "paid" | "pending" | "failed". */
-const settle = async (payment, paymentId) => {
-  let rp = await razorpay().payments.fetch(paymentId);
+/** Verifies real payment state from Razorpay without redundant re-fetches. */
+const settleWithFetchedPayment = async (payment, rp) => {
   if (
     rp.order_id !== payment.orderId ||
     Number(rp.amount) !== payment.amount ||
     rp.currency !== payment.currency
   ) {
-    throw new Error(
-      `Payment ${paymentId} does not match order ${payment.orderId}`,
-    );
+    throw new Error(`Payment ${rp.id} does not match order ${payment.orderId}`);
   }
-  if (rp.status === "authorized") rp = await capture(payment, paymentId);
 
-  if (rp.status === "captured") {
-    const saved = await activate(payment.orderId, paymentId);
+  let current = rp;
+  if (current.status === "authorized") {
+    current = await capture(payment, current.id);
+  }
+
+  if (current.status === "captured") {
+    const saved = await activate(payment.orderId, current.id);
     return saved?.status === "refunded" ? "refunded" : "paid";
   }
-  return rp.status === "failed" ? "failed" : "pending";
+
+  return current.status === "failed" ? "failed" : "pending";
 };
 
-/** Recovery when the browser closed or the webhook was missed. */
+const settle = async (payment, paymentId) => {
+  const rp = await withTimeout(
+    razorpay().payments.fetch(paymentId),
+    RAZORPAY_TIMEOUT_MS,
+    "Razorpay fetch payment",
+  );
+  return settleWithFetchedPayment(payment, rp);
+};
+
+/** Recovers state when browser closed or webhook was delayed. */
 const reconcile = async (payment) => {
   if (payment.status === "refunded") return "refunded";
   if (payment.status === "paid") {
     await applyToSubscription(payment);
     return "paid";
   }
-  const { items } = await razorpay().orders.fetchPayments(payment.orderId);
+
+  const { items } = await withTimeout(
+    razorpay().orders.fetchPayments(payment.orderId),
+    RAZORPAY_TIMEOUT_MS,
+    "Razorpay fetch order payments",
+  );
+
   const hit =
     items.find((p) => p.status === "captured") ||
     items.find((p) => p.status === "authorized");
-  if (hit) return settle(payment, hit.id);
-  return "pending"; // the customer can still retry on this order
+
+  if (hit) {
+    return settleWithFetchedPayment(payment, hit);
+  }
+  return "pending";
 };
 
-/** Full refunds only: removes the days that order added. Safe to retry. */
+/** Full refunds only: removes the days added by that order once. */
 const revoke = async (paymentId) => {
   try {
-    // Also matches "refunded", so a retry can finish a half-done revoke.
     const payment = await Payment.findOneAndUpdate(
       { paymentId, status: { $in: ["paid", "refunded"] } },
       { $set: { status: "refunded" } },
@@ -176,7 +226,6 @@ const revoke = async (paymentId) => {
     if (!payment) return;
 
     const { user, plan, billing, orderId } = payment;
-    // One atomic update, so the days are removed only once.
     await Subscription.collection.updateOne(
       {
         user,
@@ -205,7 +254,7 @@ const revoke = async (paymentId) => {
   }
 };
 
-/** Routes a verified webhook event. Errors are thrown so Razorpay retries. */
+/** Routes verified webhook events. Throws on error so Razorpay retries. */
 const handleEvent = async (event) => {
   const entity = event?.payload?.payment?.entity;
   if (!entity) return;
@@ -214,7 +263,7 @@ const handleEvent = async (event) => {
     ["payment.captured", "order.paid"].includes(event.event) &&
     entity.order_id
   ) {
-    const payment = await Payment.findOne({ orderId: entity.order_id });
+    const payment = await Payment.findOne({ orderId: entity.order_id }).lean();
     if (payment && Number(entity.amount) === payment.amount) {
       await activate(payment.orderId, entity.id);
     }

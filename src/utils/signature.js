@@ -1,12 +1,13 @@
+// utils/signature.js
 const crypto = require("crypto");
 
 const safeEqual = (a, b) => {
-  const ba = buffer.from(String(a), "utf8");
-  const bb = buffer.from(String(b), "utf8");
+  const ba = Buffer.from(String(a), "utf8");
+  const bb = Buffer.from(String(b), "utf8");
   return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 };
 
-/** Checkout callback: HMAC_SHA256(order_id = "|" + payment_id, key_secret)  **/
+/** Checkout callback: HMAC_SHA256(order_id + "|" + payment_id, key_secret) */
 const verifyCheckoutSignature = ({ orderId, paymentId, signature, secret }) => {
   if (!orderId || !paymentId || !signature || !secret) return false;
   const expected = crypto
@@ -16,7 +17,7 @@ const verifyCheckoutSignature = ({ orderId, paymentId, signature, secret }) => {
   return safeEqual(expected, signature);
 };
 
-/** Webhook: HMAC_SHA256(raw request body, webhook_secret) **/
+/** Webhook: HMAC_SHA256(raw request body, webhook_secret) */
 const verifyWebhookSignature = ({ rawBody, signature, secret }) => {
   if (!rawBody || !signature || !secret) return false;
   const expected = crypto

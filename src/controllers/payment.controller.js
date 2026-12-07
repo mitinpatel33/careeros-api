@@ -1,89 +1,35 @@
-const { Payment } = require("../models/Payment");
-const Subscription = require("../models/Subscription");
-const { PLANS } = require("../config/plans");
+// controllers/payment.controller.js
+const {
+  createOrder,
+  settle,
+  reconcile,
+  handleEvent,
+} = require("../services/payment.service");
 const {
   verifyCheckoutSignature,
   verifyWebhookSignature,
 } = require("../utils/signature");
-const service = require("../services/payment.service");
+const { Payment } = require("../models/Payment");
+const Subscription = require("../models/Subscription");
+const { PLANS } = require("../config/plans");
 const { successResponse, errorResponse } = require("../utils/apiResponse");
 
-const sendError = (res, status, code, message) =>
-  errorResponse(res, message, status, [{ code }]);
-
-/** Wraps a handler so every unexpected error is logged and answered the same way. */
-const handle = (label, status, code, message, fn) => async (req, res) => {
+// POST /api/payments/order
+exports.createPaymentOrder = async (req, res) => {
   try {
-    return await fn(req, res);
-  } catch (err) {
-    console.error(`${label}:`, err);
-    return sendError(res, status, code, message);
-  }
-};
+    const userId = req.user?.id || req.user?._id;
+    const { planId, billing = "monthly" } = req.body || {};
 
-const summary = async (userId) => {
-  const s = await Subscription.effective(userId);
-  return {
-    plan: s.plan,
-    billing: s.billing,
-    status: s.status,
-    expiresAt: s.expiresAt,
-  };
-};
-
-const respond = async (res, userId, state) => {
-  if (state === "paid") {
-    return successResponse(res, "Payment successful", {
-      state,
-      ...(await summary(userId)),
-    });
-  }
-  if (state === "failed")
-    return sendError(res, 402, "PAYMENT_FAILED", "The payment failed");
-  if (state === "refunded")
-    return sendError(res, 409, "PAYMENT_REFUNDED", "This payment was refunded");
-  return successResponse(
-    res,
-    "Payment is not confirmed yet",
-    { state: "pending" },
-    202,
-  );
-};
-
-// POST /api/payments/order   { planId, billing }
-exports.createOrder = handle(
-  "createOrder",
-  502,
-  "ORDER_FAILED",
-  "Could not start the payment. Please try again.",
-  async (req, res) => {
-    const { planId, billing } = req.body || {};
-    if (
-      !["pro", "premium"].includes(planId) ||
-      !["monthly", "yearly"].includes(billing)
-    ) {
-      return sendError(
-        res,
-        400,
-        "INVALID_PLAN",
-        "Invalid plan or billing cycle",
-      );
+    const planConfig = PLANS[planId];
+    if (!planConfig || !planConfig.prices?.[billing]) {
+      return errorResponse(res, "Invalid plan or billing cycle", 400, [
+        { code: "INVALID_PLAN_BILLING" },
+      ]);
     }
 
-    const plan = PLANS[planId];
-    const current = await Subscription.effective(req.user.id);
-    if (PLANS[current.plan].rank > plan.rank) {
-      return sendError(
-        res,
-        409,
-        "PLAN_ALREADY_HIGHER",
-        `You already have ${PLANS[current.plan].name}`,
-      );
-    }
-
-    const amount = plan.price[billing] * 100; // paise
-    const order = await service.createOrder({
-      userId: req.user.id,
+    const amount = planConfig.prices[billing]; // in paise (e.g., 29900 for ₹299)
+    const { order, payment } = await createOrder({
+      userId,
       planId,
       billing,
       amount,
@@ -91,115 +37,139 @@ exports.createOrder = handle(
 
     return successResponse(
       res,
-      "Order created",
+      "Payment order created",
       {
         orderId: order.id,
         amount: order.amount,
         currency: order.currency,
         keyId: process.env.RAZORPAY_KEY_ID,
-        description: `Career OS ${plan.name} (${billing})`,
+        paymentId: payment._id,
+        plan: planId,
+        billing,
       },
       201,
     );
-  },
-);
+  } catch (err) {
+    console.error("createPaymentOrder error:", err);
+    const isTimeout = err.message?.includes("timed out");
+    return errorResponse(
+      res,
+      isTimeout
+        ? "Payment gateway took too long to respond. Please try again."
+        : "Could not start the payment. Please try again.",
+      isTimeout ? 504 : 502,
+      [{ code: isTimeout ? "GATEWAY_TIMEOUT" : "ORDER_CREATION_FAILED" }],
+    );
+  }
+};
 
 // POST /api/payments/verify
-exports.verify = handle(
-  "verify",
-  500,
-  "VERIFY_ERROR",
-  "We could not confirm the payment yet",
-  async (req, res) => {
-    const {
-      razorpay_order_id: orderId,
-      razorpay_payment_id: paymentId,
-      razorpay_signature: signature,
-    } = req.body || {};
-    if (
-      ![orderId, paymentId, signature].every((v) => typeof v === "string" && v)
-    ) {
-      return sendError(res, 400, "INVALID_REQUEST", "Missing payment details");
-    }
+exports.verifyPayment = async (req, res) => {
+  try {
+    const userId = req.user?.id || req.user?._id;
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } =
+      req.body || {};
 
-    const payment = await Payment.findOne({ orderId, user: req.user.id });
-    if (!payment)
-      return sendError(res, 404, "ORDER_NOT_FOUND", "Order not found");
-
-    const valid = verifyCheckoutSignature({
-      orderId,
-      paymentId,
-      signature,
+    const isValid = verifyCheckoutSignature({
+      orderId: razorpay_order_id,
+      paymentId: razorpay_payment_id,
+      signature: razorpay_signature,
       secret: process.env.RAZORPAY_KEY_SECRET,
     });
-    if (!valid)
-      return sendError(
-        res,
-        400,
-        "SIGNATURE_MISMATCH",
-        "Payment verification failed",
-      );
 
-    return respond(res, req.user.id, await service.settle(payment, paymentId));
-  },
-);
+    if (!isValid) {
+      return errorResponse(res, "Invalid payment signature", 400, [
+        { code: "INVALID_SIGNATURE" },
+      ]);
+    }
+
+    const payment = await Payment.findOne({
+      orderId: razorpay_order_id,
+      user: userId,
+    });
+    if (!payment) {
+      return errorResponse(res, "Payment order not found", 404, [
+        { code: "ORDER_NOT_FOUND" },
+      ]);
+    }
+
+    const state = await settle(payment, razorpay_payment_id);
+    const subscription = await Subscription.effective(userId);
+
+    return successResponse(res, "Payment processed", {
+      status: state,
+      orderId: payment.orderId,
+      subscription,
+    });
+  } catch (err) {
+    console.error("verifyPayment error:", err);
+    return errorResponse(res, "Payment verification failed", 500, [
+      { code: "VERIFICATION_FAILED" },
+    ]);
+  }
+};
 
 // GET /api/payments/status/:orderId
-exports.status = handle(
-  "status",
-  500,
-  "STATUS_ERROR",
-  "Could not check the payment",
-  async (req, res) => {
+exports.getPaymentStatus = async (req, res) => {
+  try {
+    const userId = req.user?.id || req.user?._id;
     const payment = await Payment.findOne({
       orderId: req.params.orderId,
-      user: req.user.id,
+      user: userId,
     });
-    if (!payment)
-      return sendError(res, 404, "ORDER_NOT_FOUND", "Order not found");
-    return respond(res, req.user.id, await service.reconcile(payment));
-  },
-);
 
-// POST /api/payments/webhook  (mounted with express.raw in app.js)
-// A non-2xx response makes Razorpay retry.
-exports.webhook = handle(
-  "webhook",
-  500,
-  "WEBHOOK_ERROR",
-  "Webhook error",
-  async (req, res) => {
+    if (!payment) {
+      return errorResponse(res, "Order not found", 404, [
+        { code: "ORDER_NOT_FOUND" },
+      ]);
+    }
+
+    const status = await reconcile(payment);
+    const subscription = await Subscription.effective(userId);
+
+    return successResponse(res, "Payment status fetched", {
+      orderId: payment.orderId,
+      status,
+      subscription,
+    });
+  } catch (err) {
+    console.error("getPaymentStatus error:", err);
+    return errorResponse(res, "Failed to check payment status", 500, [
+      { code: "STATUS_CHECK_FAILED" },
+    ]);
+  }
+};
+
+// POST /api/payments/webhook (mount with express.raw({ type: "application/json" }))
+exports.razorpayWebhook = async (req, res) => {
+  try {
+    const signature = req.headers["x-razorpay-signature"];
+    const rawBody = Buffer.isBuffer(req.body)
+      ? req.body
+      : JSON.stringify(req.body);
+
     const valid = verifyWebhookSignature({
-      rawBody: req.body,
-      signature: req.headers["x-razorpay-signature"],
+      rawBody,
+      signature,
       secret: process.env.RAZORPAY_WEBHOOK_SECRET,
     });
-    if (!valid)
-      return sendError(res, 400, "SIGNATURE_MISMATCH", "Invalid signature");
 
-    await service.handleEvent(JSON.parse(req.body.toString("utf8")));
-    return successResponse(res, "Received");
-  },
-);
+    if (!valid) {
+      return errorResponse(res, "Invalid webhook signature", 400, [
+        { code: "INVALID_WEBHOOK_SIGNATURE" },
+      ]);
+    }
 
-// GET /api/payments/me
-exports.me = handle(
-  "me",
-  500,
-  "FETCH_ERROR",
-  "Could not load your subscription",
-  async (req, res) => {
-    const [subscription, payments] = await Promise.all([
-      summary(req.user.id),
-      Payment.find({ user: req.user.id, status: { $ne: "created" } })
-        .sort({ createdAt: -1 })
-        .limit(10)
-        .select("orderId paymentId plan billing amount status paidAt createdAt")
-        .lean(),
+    const event = Buffer.isBuffer(req.body)
+      ? JSON.parse(req.body.toString("utf8"))
+      : req.body;
+    await handleEvent(event);
+
+    return successResponse(res, "Webhook handled", { received: true });
+  } catch (err) {
+    console.error("razorpayWebhook error:", err);
+    return errorResponse(res, "Webhook processing failed", 500, [
+      { code: "WEBHOOK_ERROR" },
     ]);
-    return successResponse(res, "Subscription fetched", {
-      subscription,
-      payments,
-    });
-  },
-);
+  }
+};

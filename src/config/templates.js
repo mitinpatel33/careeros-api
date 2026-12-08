@@ -1,16 +1,10 @@
-// Minimum plan per resume template.
-const TEMPLATE_PLAN = {
-  classic: "free",
-  modern: "pro",
-  executive: "premium",
-};
+const { PLANS } = require("./plans");
 
-// Keep in sync with the frontend TEMPLATE_TIER. Anything not listed is "pro".
 const FREE = [
   "crimson-header",
   "midnight-sidebar",
   "navy-classic",
-  // legacy templates
+  // legacy
   "classic-blue",
   "sidebar-network",
   "photo-top-classic",
@@ -21,7 +15,6 @@ const FREE = [
   "blue-sidebar",
   "coral-header",
 ];
-
 const PREMIUM = [
   "violet-cards",
   "rose-banner",
@@ -32,11 +25,20 @@ const PREMIUM = [
   "charcoal-terminal",
   "ruby-monogram",
 ];
+const DEFAULT_TEMPLATE = "crimson-header";
 
-const tierOf = (templateId) => {
-  if (FREE.includes(templateId)) return "free";
-  if (PREMIUM.includes(templateId)) return "premium";
-  return "pro";
+const tierOf = (id) =>
+  FREE.includes(id) ? "free" : PREMIUM.includes(id) ? "premium" : "pro";
+const canUse = (plan, id) => PLANS[plan].rank >= PLANS[tierOf(id)].rank;
+/** Use at render/export time: lapsed plan => safe free template. */
+const resolveTemplate = (id, plan) =>
+  id && canUse(plan, id) ? id : DEFAULT_TEMPLATE;
+
+module.exports = {
+  FREE,
+  PREMIUM,
+  DEFAULT_TEMPLATE,
+  tierOf,
+  canUse,
+  resolveTemplate,
 };
-
-module.exports = { TEMPLATE_PLAN, tierOf };

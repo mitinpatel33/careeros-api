@@ -1,17 +1,20 @@
-// src/routes/payment.routes.js
 const express = require("express");
 const router = express.Router();
-const {
-  createPaymentOrder,
-  verifyPayment,
-  getPaymentStatus,
-} = require("../controllers/payment.controller");
-const { authorize } = require("../middlewares/auth.middleware");
+const controller = require("../controllers/payment.controller");
+const { protect, authorize } = require("../middlewares/auth.middleware");
+const { ROLES } = require("../constants/roles");
 
-// Note: POST /webhook is registered in app.js (before express.json) so it gets the raw body.
+// Public
+router.get("/plans", controller.getPlans);
 
-router.post("/order", authorize, createPaymentOrder);
-router.post("/verify", authorize, verifyPayment);
-router.get("/status/:orderId", authorize, getPaymentStatus);
+// Everything below needs a logged-in candidate
+router.use(protect);
+router.use(authorize(ROLES.CANDIDATE));
+
+router.get("/me", controller.getMe);
+router.post("/quote", controller.getQuote);
+router.post("/order", controller.createPaymentOrder);
+router.post("/verify", controller.verifyPayment);
+router.get("/status/:orderId", controller.getPaymentStatus);
 
 module.exports = router;

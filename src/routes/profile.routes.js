@@ -23,7 +23,7 @@ const {
   getPublishStatus,
   unpublishProfile,
 } = require("../controllers/candidateProfile.controller");
-const { requireTemplateAccess } = require("../middlewares/plan.middleware");
+const { requireBulkTemplateAccess, requireTemplateAccess } = require("../middlewares/plan.middleware");
 
 const router = express.Router();
 
@@ -93,8 +93,8 @@ router.post("/import-resume", upload.single("file"), importResume);
  *       200:
  *         description: All profile sections saved successfully
  */
-router.post("/bulk-save", requireTemplateAccess, bulkSaveProfile);
-
+router.post("/bulk-save", requireBulkTemplateAccess, bulkSaveProfile);
+router.post("/publish", publishProfile);
 /**
  * @swagger
  * /profile/completion:
@@ -181,7 +181,7 @@ router.get("/check-slug", checkSlug);
  *       403:
  *         description: Candidate role required
  */
-router.post("/publish", requireTemplateAccess, publishProfile);
+router.post("/publish", publishProfile);
 router.post("/unpublish", unpublishProfile);
 router.get("/published-url", getPublishStatus);
 

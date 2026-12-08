@@ -1,79 +1,114 @@
-// services/payment.service.js
 const Razorpay = require("razorpay");
+const mongoose = require("mongoose");
 const { Payment } = require("../models/Payment");
 const Subscription = require("../models/Subscription");
+const WebhookEvent = require("../models/WebhookEvent");
 const { PLANS, BILLING_DAYS } = require("../config/plans");
+const { PricingError } = require("./pricing.service");
 
 const DAY = 24 * 60 * 60 * 1000;
-const RAZORPAY_TIMEOUT_MS = Number(process.env.RAZORPAY_TIMEOUT_MS || 8000);
+const TIMEOUT_MS = Number(process.env.RAZORPAY_TIMEOUT_MS || 6000);
+const REUSE_MS = 15 * 60 * 1000;
+const toObjectId = (v) => new mongoose.Types.ObjectId(String(v));
 
 let client;
-
 const razorpay = () => {
-  if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
-    throw new Error("RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET is not configured");
-  }
-  if (!client) {
-    client = new Razorpay({
-      key_id: process.env.RAZORPAY_KEY_ID,
-      key_secret: process.env.RAZORPAY_KEY_SECRET,
-      headers: {
-        "Content-Type": "application/json",
-      },
-    });
-    // Enforce request timeout on underlying axios/request instance if present
-    if (client.instance?.defaults) {
-      client.instance.defaults.timeout = RAZORPAY_TIMEOUT_MS;
-    }
-  }
-  return client;
+  const { RAZORPAY_KEY_ID: key_id, RAZORPAY_KEY_SECRET: key_secret } =
+    process.env;
+  if (!key_id || !key_secret)
+    throw new Error("Razorpay keys are not configured");
+  return (client ||= new Razorpay({ key_id, key_secret }));
 };
 
-/** Helper to race any Razorpay call against a hard timeout */
-const withTimeout = (
-  promise,
-  ms = RAZORPAY_TIMEOUT_MS,
-  label = "Razorpay request",
-) =>
-  Promise.race([
-    promise,
-    new Promise((_, reject) =>
-      setTimeout(
-        () => reject(new Error(`${label} timed out after ${ms}ms`)),
-        ms,
-      ),
-    ),
-  ]);
+const withTimeout = (promise, label = "Razorpay request", ms = TIMEOUT_MS) => {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${label} timed out after ${ms}ms`)),
+      ms,
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+};
 
-/** Creates the Razorpay order and its local Payment record. */
-const createOrder = async ({ userId, planId, billing, amount }) => {
+/** Creates (or reuses a recent unpaid, identical) order. q comes from pricing.quote(). */
+const createOrder = async (userId, q) => {
+  const reusable = await Payment.findOne({
+    user: userId,
+    plan: q.planId,
+    billing: q.billing,
+    amount: q.amount,
+    status: "created",
+    createdAt: { $gte: new Date(Date.now() - REUSE_MS) },
+  })
+    .sort({ createdAt: -1 })
+    .lean();
+
+  if (reusable)
+    return {
+      id: reusable.orderId,
+      amount: reusable.amount,
+      currency: reusable.currency,
+    };
+
   const order = await withTimeout(
     razorpay().orders.create({
-      amount,
-      currency: "INR",
-      receipt: `cos_${String(userId).slice(-8)}_${Date.now()}`.slice(0, 40),
-      notes: { userId: String(userId), planId, billing },
+      amount: q.amount,
+      currency: q.currency,
+      receipt: `cos_${String(userId).slice(-8)}_${Date.now().toString(36)}`,
+      notes: {
+        userId: String(userId),
+        planId: q.planId,
+        billing: q.billing,
+        kind: q.kind,
+      },
     }),
-    RAZORPAY_TIMEOUT_MS,
     "Razorpay createOrder",
   );
 
-  const payment = await Payment.create({
+  await Payment.create({
     user: userId,
     orderId: order.id,
-    plan: planId,
-    billing,
-    amount,
+    plan: q.planId,
+    billing: q.billing,
+    kind: q.kind,
+    baseAmount: q.baseAmount,
+    creditAmount: q.creditAmount,
+    amount: q.amount,
+    currency: q.currency,
   });
-
-  return { order, payment };
+  return order;
 };
 
-/** Extends/starts the subscription once per order using a single atomic upsert. */
+/**
+ * Applies an order to the subscription exactly once (guarded by appliedOrders).
+ * Same plan active  -> extend from expiresAt. Upgrade/new -> start now (credit was already
+ * deducted from the price). The raw driver does not cast, so user is converted to ObjectId.
+ */
 const applyToSubscription = async (payment) => {
-  const { user, plan, billing, orderId } = payment;
+  const { plan, billing, orderId } = payment;
+  const user = toObjectId(payment.user);
   const now = new Date();
   const length = BILLING_DAYS[billing] * DAY;
+
+  try {
+    await Subscription.collection.updateOne(
+      { user },
+      {
+        $setOnInsert: {
+          plan: "free",
+          status: "active",
+          appliedOrders: [],
+          revokedOrders: [],
+          createdAt: now,
+          updatedAt: now,
+        },
+      },
+      { upsert: true },
+    );
+  } catch (e) {
+    if (e.code !== 11000) throw e;
+  }
 
   const higher = Object.keys(PLANS).filter(
     (id) => PLANS[id].rank > PLANS[plan].rank,
@@ -89,8 +124,7 @@ const applyToSubscription = async (payment) => {
     [
       {
         $set: {
-          user: { $ifNull: ["$user", user] },
-          plan: { $cond: [keepHigher, { $ifNull: ["$plan", "free"] }, plan] },
+          plan: { $cond: [keepHigher, "$plan", plan] },
           billing: { $cond: [keepHigher, "$billing", billing] },
           expiresAt: {
             $cond: [keepHigher, "$expiresAt", { $add: [start, length] }],
@@ -99,162 +133,125 @@ const applyToSubscription = async (payment) => {
           appliedOrders: {
             $concatArrays: [{ $ifNull: ["$appliedOrders", []] }, [orderId]],
           },
-          createdAt: { $ifNull: ["$createdAt", now] },
           updatedAt: now,
         },
       },
     ],
-    { upsert: true },
   );
 };
 
-/** Idempotent activation: safe to call from verify, webhook, or status check. */
+/** Idempotent. Called from verify, webhook and status. Self-heals a crash between the two writes. */
 const activate = async (orderId, paymentId) => {
-  try {
-    let payment = await Payment.findOneAndUpdate(
-      { orderId, status: { $in: ["created", "failed"] } },
-      {
-        $set: { status: "paid", paymentId, paidAt: new Date() },
-        $unset: { failureReason: "" },
-      },
-      { new: true },
-    );
+  let payment = await Payment.findOneAndUpdate(
+    { orderId, status: { $in: ["created", "failed"] } },
+    {
+      $set: { status: "paid", paymentId, paidAt: new Date() },
+      $unset: { failureReason: "" },
+    },
+    { new: true },
+  ).lean();
 
-    // If already "paid" (e.g., retry after crash), fetch once to heal subscription
-    if (!payment) {
-      payment = await Payment.findOne({ orderId }).lean();
-    }
-
-    if (payment?.status === "paid") {
-      await applyToSubscription(payment);
-    }
-    return payment;
-  } catch (err) {
-    console.error(
-      `activate failed (order ${orderId}, payment ${paymentId}):`,
-      err,
-    );
-    throw err;
-  }
+  if (!payment) payment = await Payment.findOne({ orderId }).lean();
+  if (payment?.status === "paid") await applyToSubscription(payment);
+  return payment;
 };
 
-/** Captures an authorized payment, tolerating parallel auto-capture. */
 const capture = async (payment, paymentId) => {
   try {
     return await withTimeout(
       razorpay().payments.capture(paymentId, payment.amount, payment.currency),
-      RAZORPAY_TIMEOUT_MS,
       "Razorpay capture",
     );
-  } catch (err) {
-    const latest = await withTimeout(
+  } catch {
+    return withTimeout(
       razorpay().payments.fetch(paymentId),
-      RAZORPAY_TIMEOUT_MS,
       "Razorpay fetch after capture",
     );
-    if (latest.status !== "captured") {
-      console.error(`capture failed (payment ${paymentId}):`, err);
-    }
-    return latest;
   }
 };
 
-/** Verifies real payment state from Razorpay without redundant re-fetches. */
+/** Trusts only what Razorpay says, and checks it matches OUR order record. */
 const settleWithFetchedPayment = async (payment, rp) => {
   if (
     rp.order_id !== payment.orderId ||
     Number(rp.amount) !== payment.amount ||
     rp.currency !== payment.currency
   ) {
-    throw new Error(`Payment ${rp.id} does not match order ${payment.orderId}`);
+    throw new PricingError(
+      "PAYMENT_MISMATCH",
+      "Payment does not match this order",
+      400,
+    );
   }
-
   let current = rp;
-  if (current.status === "authorized") {
+  if (current.status === "authorized")
     current = await capture(payment, current.id);
-  }
 
   if (current.status === "captured") {
     const saved = await activate(payment.orderId, current.id);
     return saved?.status === "refunded" ? "refunded" : "paid";
   }
-
   return current.status === "failed" ? "failed" : "pending";
 };
 
+/** /verify path: signature already checked by the controller; now confirm with Razorpay. */
 const settle = async (payment, paymentId) => {
   const rp = await withTimeout(
     razorpay().payments.fetch(paymentId),
-    RAZORPAY_TIMEOUT_MS,
     "Razorpay fetch payment",
   );
   return settleWithFetchedPayment(payment, rp);
 };
 
-/** Recovers state when browser closed or webhook was delayed. */
+/** /status path: browser closed or webhook delayed. */
 const reconcile = async (payment) => {
   if (payment.status === "refunded") return "refunded";
   if (payment.status === "paid") {
     await applyToSubscription(payment);
     return "paid";
   }
-
   const { items } = await withTimeout(
     razorpay().orders.fetchPayments(payment.orderId),
-    RAZORPAY_TIMEOUT_MS,
     "Razorpay fetch order payments",
   );
-
   const hit =
     items.find((p) => p.status === "captured") ||
     items.find((p) => p.status === "authorized");
-
-  if (hit) {
-    return settleWithFetchedPayment(payment, hit);
-  }
-  return "pending";
+  return hit ? settleWithFetchedPayment(payment, hit) : "pending";
 };
 
-/** Full refunds only: removes the days added by that order once. */
+/** Full refunds only: removes the days that order added, once. */
 const revoke = async (paymentId) => {
-  try {
-    const payment = await Payment.findOneAndUpdate(
-      { paymentId, status: { $in: ["paid", "refunded"] } },
-      { $set: { status: "refunded" } },
-      { new: true },
-    );
-    if (!payment) return;
+  const payment = await Payment.findOneAndUpdate(
+    { paymentId, status: { $in: ["paid", "refunded"] } },
+    { $set: { status: "refunded" } },
+    { new: true },
+  ).lean();
+  if (!payment) return;
 
-    const { user, plan, billing, orderId } = payment;
-    await Subscription.collection.updateOne(
+  const { plan, billing, orderId } = payment;
+  await Subscription.collection.updateOne(
+    {
+      user: toObjectId(payment.user),
+      plan,
+      expiresAt: { $ne: null },
+      appliedOrders: orderId,
+      revokedOrders: { $ne: orderId },
+    },
+    [
       {
-        user,
-        plan,
-        expiresAt: { $ne: null },
-        appliedOrders: orderId,
-        revokedOrders: { $ne: orderId },
-      },
-      [
-        {
-          $set: {
-            expiresAt: {
-              $subtract: ["$expiresAt", BILLING_DAYS[billing] * DAY],
-            },
-            revokedOrders: {
-              $concatArrays: [{ $ifNull: ["$revokedOrders", []] }, [orderId]],
-            },
-            updatedAt: new Date(),
+        $set: {
+          expiresAt: { $subtract: ["$expiresAt", BILLING_DAYS[billing] * DAY] },
+          revokedOrders: {
+            $concatArrays: [{ $ifNull: ["$revokedOrders", []] }, [orderId]],
           },
+          updatedAt: new Date(),
         },
-      ],
-    );
-  } catch (err) {
-    console.error(`revoke failed (payment ${paymentId}):`, err);
-    throw err;
-  }
+      },
+    ],
+  );
 };
 
-/** Routes verified webhook events. Throws on error so Razorpay retries. */
 const handleEvent = async (event) => {
   const entity = event?.payload?.payment?.entity;
   if (!entity) return;
@@ -264,7 +261,11 @@ const handleEvent = async (event) => {
     entity.order_id
   ) {
     const payment = await Payment.findOne({ orderId: entity.order_id }).lean();
-    if (payment && Number(entity.amount) === payment.amount) {
+    if (
+      payment &&
+      Number(entity.amount) === payment.amount &&
+      entity.currency === payment.currency
+    ) {
       await activate(payment.orderId, entity.id);
     }
   } else if (event.event === "payment.failed" && entity.order_id) {
@@ -286,6 +287,25 @@ const handleEvent = async (event) => {
   }
 };
 
+/** Webhook entry: de-duplicates by Razorpay event id. On failure the marker is removed so the retry runs. */
+const handleWebhook = async (event, eventId) => {
+  if (eventId) {
+    try {
+      await WebhookEvent.create({ eventId, event: event?.event });
+    } catch (e) {
+      if (e.code === 11000) return "duplicate";
+      throw e;
+    }
+  }
+  try {
+    await handleEvent(event);
+    return "processed";
+  } catch (e) {
+    if (eventId) await WebhookEvent.deleteOne({ eventId }).catch(() => {});
+    throw e;
+  }
+};
+
 module.exports = {
   razorpay,
   createOrder,
@@ -293,5 +313,5 @@ module.exports = {
   settle,
   reconcile,
   revoke,
-  handleEvent,
+  handleWebhook,
 };

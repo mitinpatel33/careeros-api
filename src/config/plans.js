@@ -1,11 +1,10 @@
-// Server-side source of truth for prices (INR, Whole rupees) and plan details. This is used to generate the pricing table on the frontend and to validate the plan selected by the user during checkout.
-
 const PLANS = {
-    free:{ name: "Free", rank: 0, price: {monthly: 0, yearly: 0}},
-    pro: { name: "Pro", rank: 1, price: {monthly: 100, yearly: 1000}},
-    premium: { name: "Premium", rank: 2, price: {monthly: 200, yearly: 2000}}
+  free: { name: "Free", rank: 0, prices: { monthly: 0, yearly: 0 } },
+  pro: { name: "Pro", rank: 1, prices: { monthly: 299, yearly: 2979 } },
+  premium: { name: "Premium", rank: 2, prices: { monthly: 799, yearly: 7959 } },
 };
-
 const BILLING_DAYS = { monthly: 30, yearly: 365 };
+const MIN_PAISE = 100; // Razorpay minimum order amount
+const toPaise = (rupees) => Math.round(rupees * 100);
 
-module.exports = { PLANS, BILLING_DAYS };
+module.exports = { PLANS, BILLING_DAYS, MIN_PAISE, toPaise };

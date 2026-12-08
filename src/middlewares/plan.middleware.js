@@ -2,23 +2,21 @@ const Subscription = require("../models/Subscription");
 const { PLANS } = require("../config/plans");
 const { tierOf } = require("../config/templates");
 const { errorResponse } = require("../utils/apiResponse");
+const getUserId = require("../utils/getUserId");
 
-exports.requireTemplateAccess = async (req, res, next) => {
+const check = async (req, res, next, required) => {
   try {
-    const templateId = req.body?.templateId || req.params?.templateId;
-    if (typeof templateId !== "string" || !templateId) {
-      return errorResponse(res, "templateId is required", 400, [
-        { code: "TEMPLATE_REQUIRED" },
+    const userId = getUserId(req);
+    if (!userId)
+      return errorResponse(res, "Unauthorized", 401, [
+        { code: "UNAUTHORIZED" },
       ]);
-    }
 
-    const required = tierOf(templateId);
-    const sub = await Subscription.effective(req.user.id);
-
+    const sub = await Subscription.effective(userId);
     if (PLANS[sub.plan].rank < PLANS[required].rank) {
       return errorResponse(
         res,
-        `This template needs the ${PLANS[required].name} plan`,
+        `This needs the ${PLANS[required].name} plan`,
         403,
         [
           {
@@ -29,11 +27,37 @@ exports.requireTemplateAccess = async (req, res, next) => {
         ],
       );
     }
+    req.subscription = sub;
     return next();
   } catch (err) {
-    console.error("requireTemplateAccess:", err);
-    return errorResponse(res, "Could not check template access", 500, [
+    console.error("plan middleware:", err);
+    return errorResponse(res, "Could not check plan access", 500, [
       { code: "ACCESS_CHECK_ERROR" },
     ]);
   }
 };
+
+/** If the request is not trying to set a template, let it through. */
+const checkTemplate = (req, res, next, templateId) => {
+  if (templateId === undefined || templateId === null || templateId === "") {
+    return next();
+  }
+  if (typeof templateId !== "string") {
+    return errorResponse(res, "templateId must be a string", 400, [
+      { code: "TEMPLATE_INVALID" },
+    ]);
+  }
+  return check(req, res, next, tierOf(templateId));
+};
+
+/** router.post("/publish", protect, requirePlan("pro"), handler) */
+exports.requirePlan = (minPlan) => (req, res, next) =>
+  check(req, res, next, minPlan);
+
+/** PUT/POST /settings -> body: { templateId } */
+exports.requireTemplateAccess = (req, res, next) =>
+  checkTemplate(req, res, next, req.body?.templateId ?? req.params?.templateId);
+
+/** POST /bulk-save -> body: { settings: { templateId }, ... } */
+exports.requireBulkTemplateAccess = (req, res, next) =>
+  checkTemplate(req, res, next, req.body?.settings?.templateId);

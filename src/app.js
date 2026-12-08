@@ -130,7 +130,21 @@ app.use("/api/auth", authRoutes);
 app.use("/api/candidate/profile", profileRoutes);
 app.use("/api/ai", aiRoutes);
 app.use("/api/interview", interviewRoutes);
+
+const limiter = (max) =>
+  rateLimit({
+    windowMs: 60_000,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+app.use("/api/payments/quote", limiter(30));
+app.use("/api/payments/order", limiter(10));
+app.use("/api/payments/verify", limiter(20));
+app.use("/api/payments/status", limiter(60));
+
 app.use("/api/payments", paymentRoutes);
+
 app.use("/", publicRoutes);
 
 // Error Middlewares

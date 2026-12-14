@@ -19,7 +19,8 @@ const { setupSwagger } = require("../swagger");
 const httpLogger = require("./middlewares/httpLogger.middleware");
 const compression = require("compression");
 const paymentRoutes = require("./routes/payment.routes");
-const { razorpayWebhook } = require("./controllers/payment.controller"); // FIX: was `webhook`
+const { razorpayWebhook } = require("./controllers/payment.controller"); 
+const aiBuilderRoutes = require("./routes/aiBuilder.routes");
 
 const app = express();
 
@@ -130,7 +131,7 @@ app.use("/api/auth", authRoutes);
 app.use("/api/candidate/profile", profileRoutes);
 app.use("/api/ai", aiRoutes);
 app.use("/api/interview", interviewRoutes);
-
+app.use("/api/ai-builder", aiBuilderRoutes);
 const limiter = (max) =>
   rateLimit({
     windowMs: 60_000,

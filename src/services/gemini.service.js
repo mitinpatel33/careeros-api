@@ -2,7 +2,7 @@ const { GoogleGenAI } = require("@google/genai");
 const NodeCache = require("node-cache");
 
 // --- Configuration ---
-const API_KEY = process.env.GEMINI_API_KEY || 'AQ.Ab8RN6Lp8jN1lw0obnekUMFyGZpoaJNYKg9e3q4SSVvWdBO4Dw';
+const API_KEY = process.env.GEMINI_API_KEY;
 if (!API_KEY) throw new Error("GEMINI_API_KEY is missing from environment variables");
 
 // Clean model string (trims accidental inline comments or spaces)

@@ -1,30 +1,42 @@
+// services/gemini.service.js
 const { GoogleGenAI } = require("@google/genai");
 const NodeCache = require("node-cache");
 
 // --- Configuration ---
 const API_KEY = process.env.GEMINI_API_KEY;
-if (!API_KEY) throw new Error("GEMINI_API_KEY is missing from environment variables");
+if (!API_KEY) {
+  throw new Error("GEMINI_API_KEY is missing from environment variables");
+}
 
-// Clean model string (trims accidental inline comments or spaces)
-const MODEL_NAME = (process.env.GEMINI_MODEL || "gemini-3.5-flash").split(" ")[0].trim();
+const PRIMARY_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash")
+  .split(" ")[0]
+  .trim();
+const FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || "")
+  .split(",")
+  .map((m) => m.trim())
+  .filter(Boolean);
+
+const MODELS = [...new Set([PRIMARY_MODEL, ...FALLBACK_MODELS])];
+
 const CACHE_TTL = parseInt(process.env.CACHE_TTL_SECONDS, 10) || 3600;
+const STALE_TTL = parseInt(process.env.STALE_CACHE_TTL_SECONDS, 10) || 86400;
 const MAX_RETRIES = parseInt(process.env.MAX_RETRIES, 10) || 2;
-const RETRY_DELAY = parseInt(process.env.RETRY_DELAY_MS, 10) || 1000;
+const RETRY_DELAY = parseInt(process.env.RETRY_DELAY_MS, 10) || 1500;
+const AI_TIMEOUT_MS = parseInt(process.env.AI_TIMEOUT_MS, 10) || 30000;
 
 // --- Initialize Client ---
 const ai = new GoogleGenAI({ apiKey: API_KEY });
 
-// --- Cache instance ---
-const cache = new NodeCache({
-  stdTTL: CACHE_TTL,
-  checkperiod: 120,
-});
+// --- Cache Instances ---
+const cache = new NodeCache({ stdTTL: CACHE_TTL, checkperiod: 120 });
+const staleCache = new NodeCache({ stdTTL: STALE_TTL, checkperiod: 300 });
 
 function _cacheKey(prompt, params = {}) {
   return `${prompt.trim()}:${JSON.stringify(params)}`;
 }
 
 function _extractJSON(text) {
+  if (!text) return null;
   try {
     return JSON.parse(text);
   } catch {
@@ -48,56 +60,129 @@ function _extractJSON(text) {
   }
 }
 
+function _getErrorStatus(error) {
+  return (
+    error?.status ||
+    error?.statusCode ||
+    error?.code ||
+    error?.error?.code ||
+    null
+  );
+}
+
+function _isRetryableError(error) {
+  const status = _getErrorStatus(error);
+  const msg = String(error?.message || "").toLowerCase();
+  return (
+    status === 503 ||
+    status === 429 ||
+    status === 500 ||
+    status === 504 ||
+    msg.includes("503") ||
+    msg.includes("unavailable") ||
+    msg.includes("high demand") ||
+    msg.includes("rate limit") ||
+    msg.includes("quota") ||
+    msg.includes("timeout") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout")
+  );
+}
+
+function _sleepWithJitter(attempt) {
+  const base = RETRY_DELAY * Math.pow(2, attempt - 1);
+  const jitter = Math.floor(Math.random() * 500);
+  return new Promise((resolve) => setTimeout(resolve, base + jitter));
+}
+
+async function _callWithTimeout(fn, timeoutMs) {
+  let timer;
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(
+            `Gemini request timed out after ${timeoutMs}ms`,
+          );
+          err.statusCode = 504;
+          reject(err);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function generateContent(prompt, params = {}, parseJson = true) {
   const cacheKey = _cacheKey(prompt, params);
   const cached = cache.get(cacheKey);
   if (cached) return cached;
 
   let lastError;
-  for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
-    try {
-      const config = {
-        temperature: 0.2,
-        maxOutputTokens: 2048,
-      };
+  let totalAttempts = 0;
 
-      if (parseJson) {
-        config.responseMimeType = "application/json";
-      }
+  for (const model of MODELS) {
+    for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
+      totalAttempts++;
+      try {
+        const config = {
+          temperature: 0.2,
+          maxOutputTokens: 2048,
+          ...(parseJson ? { responseMimeType: "application/json" } : {}),
+        };
 
-      // Modern API Call using @google/genai
-      const response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents: prompt,
-        config: config,
-      });
+        const response = await _callWithTimeout(
+          () =>
+            ai.models.generateContent({
+              model,
+              contents: prompt,
+              config,
+            }),
+          AI_TIMEOUT_MS,
+        );
 
-      const text = response.text;
-
-      let parsed = text;
-      if (parseJson) {
-        parsed = _extractJSON(text);
-        if (!parsed) {
-          parsed = { raw: text ? text.trim() : "" };
+        const text = response.text;
+        let parsed = text;
+        if (parseJson) {
+          parsed = _extractJSON(text) || { raw: text ? text.trim() : "" };
         }
-      }
 
-      cache.set(cacheKey, parsed);
-      return parsed;
-    } catch (error) {
-      lastError = error;
-      console.warn(`AI call attempt ${attempt} failed: ${error.message}`);
-      if (attempt <= MAX_RETRIES) {
-        const delay = RETRY_DELAY * Math.pow(2, attempt - 1);
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        cache.set(cacheKey, parsed);
+        staleCache.set(cacheKey, parsed);
+        return parsed;
+      } catch (error) {
+        lastError = error;
+        console.warn(
+          `AI call failed (model=${model}, attempt=${attempt}/${MAX_RETRIES + 1}): ${error.message}`,
+        );
+
+        if (!_isRetryableError(error)) {
+          break;
+        }
+
+        if (attempt <= MAX_RETRIES) {
+          await _sleepWithJitter(attempt);
+        }
       }
     }
   }
 
+  const stale = staleCache.get(cacheKey);
+  if (stale) {
+    console.warn(
+      "Serving stale cached AI response due to upstream unavailability.",
+    );
+    return stale;
+  }
+
+  const status = _getErrorStatus(lastError);
   const customError = new Error(
-    `AI service failed after ${MAX_RETRIES + 1} attempts: ${lastError?.message || "Unknown error"}`
+    `AI service failed after ${totalAttempts} attempts: ${lastError?.message || "Unknown error"}`,
   );
-  customError.statusCode = 500;
+  customError.statusCode =
+    status === 503 || status === 429 || status === 504 ? status : 502;
   throw customError;
 }
 

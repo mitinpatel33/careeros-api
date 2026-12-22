@@ -1,3 +1,4 @@
+// controllers/candidate-profile.controller.js
 const mongoose = require("mongoose");
 const {
   ProfileAchievement,
@@ -270,8 +271,6 @@ exports.deleteCollection = (section) =>
   });
 
 /* ------------------------------ completion ------------------------------ */
-// Weighted over the steps THIS user actually has (common + chosen), so a doctor
-// who skips "projects" is not penalised and can still reach 100%.
 exports.getCompletion = asyncHandler(async (req, res) => {
   const userId = req.user._id;
   const steps = resolveDataSteps(await getUserSetting(userId));
@@ -528,7 +527,7 @@ exports.bulkSaveProfile = asyncHandler(async (req, res) => {
   const userId = req.user._id;
   const payload = normalizePayloadDates(req.body) || {};
 
-  // 1) validate every list first, so a bad record stops the import before anything changes.
+  // 1) Validate every list in memory before touching the DB.
   //    Empty lists are skipped: a resume without "projects" must not delete saved projects.
   const lists = await Promise.all(
     Object.entries(collectionSectionModels)
@@ -539,6 +538,7 @@ exports.bulkSaveProfile = asyncHandler(async (req, res) => {
       ]),
   );
 
+  // 2) Prepare and validate every single section in memory before touching the DB.
   const singles = Object.entries(singleSectionModels)
     .map(([key, Model]) => [
       Model,
@@ -546,10 +546,13 @@ exports.bulkSaveProfile = asyncHandler(async (req, res) => {
     ])
     .filter(([, data]) => Object.keys(data).length > 0);
 
-  // 2) write
+  await Promise.all(
+    singles.map(([Model, data]) => new Model({ ...data, userId }).validate()),
+  );
+
+  // 3) Write only after all single and list sections pass validation.
   await Promise.all([
     ...singles.map(([Model, data]) =>
-      // updateOne: nothing to hydrate or return, the response doesn't use it
       Model.updateOne(
         { userId },
         { $set: { ...data, userId } },

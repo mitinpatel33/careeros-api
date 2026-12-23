@@ -8,7 +8,7 @@ const {
 } = require("../controllers/ai.controller");
 const { protect, authorize } = require("../middlewares/auth.middleware");
 const { ROLES } = require("../constants/roles");
-const { securityHeaders } = require("../middlewares/security.middleware");
+const { aiLimiter } = require("../middlewares/security.middleware");
 const router = express.Router();
 
 // Authentication Middleware
@@ -120,7 +120,7 @@ router.post("/suggest-skills", suggestSkills);
  *       403:
  *         description: Candidate role required
  */
-router.post("/enhance-description" , protect, securityHeaders.aiLimiter, enhanceDescription);
+router.post("/enhance-description" , aiLimiter, enhanceDescription);
 
 /**
  * @swagger

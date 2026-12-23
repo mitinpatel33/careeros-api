@@ -9,6 +9,7 @@ const {
   fetchOrGenerateMockTest,
   getRecentActivity,
 } = require("../controllers/interview.controller");
+const { protect } = require("../middlewares/auth.middleware");
 
 router.get("/categories", getCategories);
 router.get("/job-titles", getJobTitlesAndStats);

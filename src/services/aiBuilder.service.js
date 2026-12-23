@@ -15,6 +15,9 @@ const { appError } = require("../utils/appError");
 const F = require("../config/aiFlow");
 const engine = require("./aiBuilder.engine");
 const analysis = require("./aiBuilder.analysis");
+const { MESSAGES } = require("../constants/messages");
+
+const { BUILDER } = MESSAGES;
 
 const { ProfileSetting, ProfilePersonalInfo } = Profile;
 const SINGLE = {
@@ -163,14 +166,15 @@ const loadUser = async (reqUser) => {
 
 const sanitizeInput = (body = {}) => {
   const action = body.action ? String(body.action) : null;
-  if (action && !ACTIONS.has(action)) throw appError("Unknown action.", 400);
+  if (action && !ACTIONS.has(action))
+    throw appError(BUILDER.UNKNOWN_ACTION, 400);
   const raw = body.text ?? body.value ?? "";
   const text = toStr(raw, 2000);
   let target;
   if (action === "jump") {
     target = body.target ? String(body.target) : undefined;
     if (!(target === "jobTitle" || QUESTION_KEYS_SET.has(target))) {
-      throw appError("Unknown section.", 400);
+      throw appError(BUILDER.UNKNOWN_SECTION, 400);
     }
   }
   return { text, action, target };
@@ -241,10 +245,7 @@ const persistCommits = async (userId, result) => {
     await Promise.all(jobs);
   } catch (e) {
     if (e.name === "ValidationError") {
-      throw appError(
-        "Some details couldn't be saved. Please re-check your last answer.",
-        422,
-      );
+      throw appError(BUILDER.SAVE_INVALID, 422);
     }
     if (e.name === "CastError") {
       console.error("[aiBuilder.persistCommits CastError]", {
@@ -252,7 +253,7 @@ const persistCommits = async (userId, result) => {
         value: e.value,
         message: e.message,
       });
-      throw appError(`Invalid format for ${e.path || "field"}.`, 400);
+      throw appError(BUILDER.INVALID_FORMAT_FIELD(e.path), 400);
     }
     throw e;
   }
@@ -434,7 +435,7 @@ exports.start = async (userId, reqUser, mode = "fresh") => {
         value: e.value,
         message: e.message,
       });
-      throw appError(`Invalid value for ${e.path || "session field"}.`, 400);
+      throw appError(BUILDER.INVALID_VALUE_FIELD(e.path), 400);
     }
     throw e;
   }
@@ -443,7 +444,7 @@ exports.start = async (userId, reqUser, mode = "fresh") => {
 exports.message = async (userId, reqUser, body) => {
   const input = sanitizeInput(body);
   const doc = await AiSession.findOne({ userId }).lean();
-  if (!doc) throw appError("No active AI session. Start one first.", 404);
+  if (!doc) throw appError(BUILDER.NO_SESSION, 404);
 
   const result = engine.turn(doc.state, input);
   if (result.reset) return exports.start(userId, reqUser, "fresh");
@@ -472,11 +473,7 @@ exports.message = async (userId, reqUser, body) => {
       $push: { transcript: { $each: log, $slice: -F.POLICY.maxTranscript } },
     },
   );
-  if (!upd.matchedCount)
-    throw appError(
-      "Your previous message is still being processed. Please try again.",
-      409,
-    );
+  if (!upd.matchedCount) throw appError(BUILDER.CONFLICT, 409);
   return { ...payload, rev: doc.rev + 1 };
 };
 

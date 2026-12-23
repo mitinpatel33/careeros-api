@@ -1,5 +1,6 @@
 const Subscription = require("../models/Subscription");
 const { PLANS, BILLING_DAYS, MIN_PAISE, toPaise } = require("../config/plans");
+const { MESSAGES } = require("../constants/messages");
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -28,7 +29,7 @@ const quote = async (userId, planId, billing = "monthly") => {
   ) {
     throw new PricingError(
       "INVALID_PLAN_BILLING",
-      "Invalid plan or billing cycle",
+      MESSAGES.PAYMENT.INVALID_PLAN,
     );
   }
 
@@ -37,7 +38,7 @@ const quote = async (userId, planId, billing = "monthly") => {
   if (currentRank > plan.rank) {
     throw new PricingError(
       "HIGHER_PLAN_ACTIVE",
-      `You already have the ${PLANS[sub.plan].name} plan`,
+      MESSAGES.PAYMENT.HIGHER_PLAN(PLANS[sub.plan].name),
       409,
     );
   }

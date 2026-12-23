@@ -1,7 +1,23 @@
-const { ProfilePersonalInfo, ProfileSummary, ProfileContactInfo, ProfileSocialInfo, ProfileSkill, ProfileEducation, ProfileExperience, ProfileProject, ProfileCertificate, ProfileAchievement, ProfileLanguage } = require("../models/candidate-profile.model");
+const {
+  ProfilePersonalInfo,
+  ProfileSummary,
+  ProfileContactInfo,
+  ProfileSocialInfo,
+  ProfileSkill,
+  ProfileEducation,
+  ProfileExperience,
+  ProfileProject,
+  ProfileCertificate,
+  ProfileAchievement,
+  ProfileLanguage,
+} = require("../models/candidate-profile.model");
 const { User } = require("../models/user.model");
 const { successResponse } = require("../utils/apiResponse");
 const { asyncHandler } = require("../utils/asyncHandler");
+const { appError } = require("../utils/appError");
+const { MESSAGES } = require("../constants/messages");
+
+const { PROFILE } = MESSAGES;
 
 // ─── Helper: Calculate profile completion ─────────────
 const calculateCompletion = async (userId) => {
@@ -55,17 +71,17 @@ const calculateCompletion = async (userId) => {
     }
   };
 
-  add(personal, 'personal', weights.personal);
-  add(summary, 'summary', weights.summary);
-  add(contact, 'contact', weights.contact);
-  add(social, 'social', weights.social);
-  add(skills, 'skills', weights.skills);
-  add(educations, 'educations', weights.educations);
-  add(experiences, 'experiences', weights.experiences);
-  add(projects, 'projects', weights.projects);
-  add(certificates, 'certificates', weights.certificates);
-  add(achievements, 'achievements', weights.achievements);
-  add(languages, 'languages', weights.languages);
+  add(personal, "personal", weights.personal);
+  add(summary, "summary", weights.summary);
+  add(contact, "contact", weights.contact);
+  add(social, "social", weights.social);
+  add(skills, "skills", weights.skills);
+  add(educations, "educations", weights.educations);
+  add(experiences, "experiences", weights.experiences);
+  add(projects, "projects", weights.projects);
+  add(certificates, "certificates", weights.certificates);
+  add(achievements, "achievements", weights.achievements);
+  add(languages, "languages", weights.languages);
 
   return { completionPercentage, completedSteps };
 };
@@ -74,7 +90,7 @@ const calculateCompletion = async (userId) => {
 const timeAgo = (date) => {
   const diff = Date.now() - new Date(date).getTime();
   const minutes = Math.floor(diff / 60000);
-  if (minutes < 1) return 'Just now';
+  if (minutes < 1) return "Just now";
   if (minutes < 60) return `${minutes} minutes ago`;
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours} hours ago`;
@@ -88,8 +104,10 @@ const timeAgo = (date) => {
 
 // ─── UPDATE: getCompletion to use the helper ──────────
 exports.getCompletion = asyncHandler(async (req, res) => {
-  const { completionPercentage, completedSteps } = await calculateCompletion(req.user._id);
-  return successResponse(res, 'Completion fetched successfully.', {
+  const { completionPercentage, completedSteps } = await calculateCompletion(
+    req.user._id,
+  );
+  return successResponse(res, PROFILE.COMPLETION_FETCHED, {
     completionPercentage,
     completedSteps,
   });
@@ -101,11 +119,13 @@ exports.getDashboard = asyncHandler(async (req, res) => {
 
   // 1. Fetch user basic info (published URL)
   const user = await User.findById(userId)
-    .select('publishedUrl profileSlug isPublished firstName lastName')
+    .select("publishedUrl profileSlug isPublished firstName lastName")
     .lean();
+  if (!user) throw appError(PROFILE.USER_NOT_FOUND, 404);
 
   // 2. Get profile completion (reuse helper)
-  const { completionPercentage, completedSteps } = await calculateCompletion(userId);
+  const { completionPercentage, completedSteps } =
+    await calculateCompletion(userId);
 
   // 3. Count items for "Total Resumes" proxy
   const [expCount, projCount, eduCount] = await Promise.all([
@@ -119,37 +139,47 @@ exports.getDashboard = asyncHandler(async (req, res) => {
   const recentExperiences = await ProfileExperience.find({ userId })
     .sort({ updatedAt: -1 })
     .limit(5)
-    .select('title updatedAt')
+    .select("title updatedAt")
     .lean();
 
   const recentResumes = recentExperiences.map((exp) => ({
-    name: exp.title || 'Untitled Resume',
+    name: exp.title || "Untitled Resume",
     updatedAt: exp.updatedAt,
     timeAgo: timeAgo(exp.updatedAt),
   }));
 
   // 5. Profile strength – missing sections
   const allSections = [
-    'personal', 'summary', 'contact', 'social',
-    'skills', 'educations', 'experiences',
-    'projects', 'certificates', 'achievements', 'languages',
+    "personal",
+    "summary",
+    "contact",
+    "social",
+    "skills",
+    "educations",
+    "experiences",
+    "projects",
+    "certificates",
+    "achievements",
+    "languages",
   ];
-  const missingSections = allSections.filter((s) => !completedSteps.includes(s));
+  const missingSections = allSections.filter(
+    (s) => !completedSteps.includes(s),
+  );
 
   // 6. ATS Score – use completion percentage (could be enhanced later)
   const atsScore = Math.round(completionPercentage);
 
   // 7. Placeholder metrics (replace with real analytics when available)
-  const profileViews = 2450;   // from analytics model
-  const downloads = 824;       // from downloads model
+  const profileViews = 2450; // from analytics model
+  const downloads = 824; // from downloads model
   const viewsData = [120, 150, 180, 200, 250, 280]; // chart data
-  const months = ['Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul'];
+  const months = ["Feb", "Mar", "Apr", "May", "Jun", "Jul"];
 
   // 8. Live resume URL
   const liveUrl = user.publishedUrl || null;
 
   // 9. Quick actions (static)
-  const quickActions = ['Create Resume', 'Import Resume', 'Download PDF'];
+  const quickActions = ["Create Resume", "Import Resume", "Download PDF"];
 
   // ─── Response ──────────────────────────────────────────
   const dashboardData = {
@@ -171,5 +201,5 @@ exports.getDashboard = asyncHandler(async (req, res) => {
     liveResumeUrl: liveUrl,
   };
 
-  return successResponse(res, 'Dashboard fetched successfully.', dashboardData);
+  return successResponse(res, PROFILE.DASHBOARD_FETCHED, dashboardData);
 });

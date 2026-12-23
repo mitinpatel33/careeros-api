@@ -2,27 +2,33 @@
 const crypto = require("crypto");
 const bcrypt = require("bcryptjs");
 const { User } = require("../models/user.model");
+const { successResponse, errorResponse } = require("../utils/apiResponse");
+const { MESSAGES } = require("../constants/messages");
+
+const { PASSWORD, AUTH } = MESSAGES;
+
+const cleanEmail = (value) =>
+  typeof value === "string" ? value.trim().toLowerCase() : "";
 
 const hashOtp = (otp) =>
   crypto.createHash("sha256").update(String(otp)).digest("hex");
 
-const generateOtp = () =>
-  Math.floor(100000 + Math.random() * 900000).toString();
+// cryptographically secure, unlike Math.random()
+const generateOtp = () => crypto.randomInt(100000, 1000000).toString();
 
 // POST /api/auth/forgot-password
 exports.forgotPassword = async (req, res, next) => {
   try {
-    const email = req.body.email?.trim().toLowerCase();
+    const email = cleanEmail(req.body?.email);
+    if (!email) return errorResponse(res, PASSWORD.EMAIL_REQUIRED, 400);
+
     const user = await User.findOne({ email }).select(
       "+resetPasswordOtpHash +resetPasswordOtpExpires +resetPasswordVerified",
     );
 
     // Generic response prevents account enumeration
     if (!user) {
-      return res.status(200).json({
-        success: true,
-        message: "If an account with that email exists, an OTP has been sent.",
-      });
+      return successResponse(res, PASSWORD.OTP_SENT, null);
     }
 
     const otp = generateOtp();
@@ -34,10 +40,7 @@ exports.forgotPassword = async (req, res, next) => {
     // TODO: Replace with your email service (SendGrid / Resend / Nodemailer)
     // await sendEmail({ to: user.email, subject: "CareerOS Password Reset OTP", text: `Your OTP is ${otp}` });
 
-    return res.status(200).json({
-      success: true,
-      message: "If an account with that email exists, an OTP has been sent.",
-    });
+    return successResponse(res, PASSWORD.OTP_SENT, null);
   } catch (err) {
     next(err);
   }
@@ -46,8 +49,11 @@ exports.forgotPassword = async (req, res, next) => {
 // POST /api/auth/verify-otp
 exports.verifyResetOtp = async (req, res, next) => {
   try {
-    const email = req.body.email?.trim().toLowerCase();
-    const otpHash = hashOtp(req.body.otp);
+    const email = cleanEmail(req.body?.email);
+    const otp = req.body?.otp;
+    if (!email || !otp)
+      return errorResponse(res, PASSWORD.EMAIL_OTP_REQUIRED, 400);
+    const otpHash = hashOtp(otp);
 
     const user = await User.findOne({
       email,
@@ -56,19 +62,13 @@ exports.verifyResetOtp = async (req, res, next) => {
     }).select("+resetPasswordVerified");
 
     if (!user) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid or expired OTP.",
-      });
+      return errorResponse(res, PASSWORD.OTP_INVALID, 400);
     }
 
     user.resetPasswordVerified = true;
     await user.save({ validateBeforeSave: false });
 
-    return res.status(200).json({
-      success: true,
-      message: "OTP verified successfully.",
-    });
+    return successResponse(res, PASSWORD.OTP_VERIFIED, null);
   } catch (err) {
     next(err);
   }
@@ -77,9 +77,13 @@ exports.verifyResetOtp = async (req, res, next) => {
 // POST /api/auth/reset-password
 exports.resetPassword = async (req, res, next) => {
   try {
-    const email = req.body.email?.trim().toLowerCase();
-    const otpHash = hashOtp(req.body.otp);
-    const { password } = req.body;
+    const email = cleanEmail(req.body?.email);
+    const { otp, password } = req.body || {};
+    if (!email || !otp || !password)
+      return errorResponse(res, PASSWORD.ALL_REQUIRED, 400);
+    if (typeof password !== "string" || password.length < 6)
+      return errorResponse(res, AUTH.PASSWORD_SHORT, 400);
+    const otpHash = hashOtp(otp);
 
     const user = await User.findOne({
       email,
@@ -90,10 +94,7 @@ exports.resetPassword = async (req, res, next) => {
     );
 
     if (!user || !user.resetPasswordVerified) {
-      return res.status(400).json({
-        success: false,
-        message: "Please verify your OTP before resetting password.",
-      });
+      return errorResponse(res, PASSWORD.VERIFY_FIRST, 400);
     }
 
     user.passwordHash = await bcrypt.hash(password, 12);
@@ -105,11 +106,7 @@ exports.resetPassword = async (req, res, next) => {
 
     await user.save();
 
-    return res.status(200).json({
-      success: true,
-      message:
-        "Password reset successful. Please log in with your new password.",
-    });
+    return successResponse(res, PASSWORD.RESET_SUCCESS, null);
   } catch (err) {
     next(err);
   }

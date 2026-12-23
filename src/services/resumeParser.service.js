@@ -1,6 +1,10 @@
 const { GoogleGenAI, Type } = require("@google/genai");
 const mammoth = require("mammoth");
 const pdfParse = require("pdf-parse-fixed");
+const { appError } = require("../utils/appError");
+const { MESSAGES } = require("../constants/messages");
+
+const { AI, RESUME } = MESSAGES;
 
 // Initialize Gemini Client
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -24,13 +28,9 @@ function cleanAndParseJson(rawText) {
   try {
     return JSON.parse(cleaned);
   } catch (parseError) {
-    console.error(
-      "❌ Invalid JSON snippet outputted by AI:",
-      cleaned.slice(0, 300),
-    );
-    throw new Error(
-      "AI output was interrupted or incorrectly formatted. Please retry.",
-    );
+    // do not log the text itself: it holds the user's personal details
+    console.error("Invalid JSON from AI, length:", cleaned.length);
+    throw appError(RESUME.PARSE_FAILED, 502);
   }
 }
 
@@ -38,8 +38,16 @@ function cleanAndParseJson(rawText) {
  * Extracts raw text from document buffer.
  */
 async function extractTextFromBuffer(buffer, mimeType) {
+  const isPdf = mimeType === "application/pdf";
+  const isWord =
+    mimeType ===
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
+    mimeType === "application/msword";
+  if (!isPdf && !isWord) throw appError(RESUME.UNSUPPORTED_FILE, 400);
+
+  let result;
   try {
-    if (mimeType === "application/pdf") {
+    if (isPdf) {
       const parsed = await pdfParse(buffer);
       const extractedText = (parsed.text || "").trim();
 
@@ -57,19 +65,15 @@ async function extractTextFromBuffer(buffer, mimeType) {
       return { isBuffer: false, text: extractedText };
     }
 
-    if (
-      mimeType ===
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
-      mimeType === "application/msword"
-    ) {
-      const result = await mammoth.extractRawText({ buffer });
-      return { isBuffer: false, text: (result.value || "").trim() };
-    }
-
-    throw new Error("Unsupported file format.");
+    result = await mammoth.extractRawText({ buffer });
   } catch (error) {
-    throw new Error(`Failed to process document: ${error.message}`);
+    console.error("Failed to process document:", error.message);
+    throw appError(RESUME.READ_FAILED, 422);
   }
+
+  const text = (result.value || "").trim();
+  if (!text) throw appError(RESUME.EMPTY_FILE, 422);
+  return { isBuffer: false, text };
 }
 
 /**
@@ -165,11 +169,16 @@ You are an expert ATS resume parser. Extract ALL profile information from the re
     parts = [{ text: `${systemInstruction}\n\nResume Text:\n${cleanedText}` }];
   }
 
-  const response = await generateContentWithRetry(
-    parts,
-    primaryModel,
-    maxTokens,
-  );
+  let response;
+  try {
+    response = await generateContentWithRetry(parts, primaryModel, maxTokens);
+  } catch (error) {
+    console.error("Resume parsing failed:", error.message);
+    const busy =
+      [429, 503].includes(error.status) ||
+      /503|UNAVAILABLE|timed out/i.test(error.message || "");
+    throw appError(busy ? AI.BUSY : AI.FAILED, busy ? 503 : 502);
+  }
   return cleanAndParseJson(response.text);
 }
 

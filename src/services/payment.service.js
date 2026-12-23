@@ -5,6 +5,7 @@ const Subscription = require("../models/Subscription");
 const WebhookEvent = require("../models/WebhookEvent");
 const { PLANS, BILLING_DAYS } = require("../config/plans");
 const { PricingError } = require("./pricing.service");
+const { MESSAGES } = require("../constants/messages");
 
 const DAY = 24 * 60 * 60 * 1000;
 const TIMEOUT_MS = Number(process.env.RAZORPAY_TIMEOUT_MS || 6000);
@@ -177,11 +178,7 @@ const settleWithFetchedPayment = async (payment, rp) => {
     Number(rp.amount) !== payment.amount ||
     rp.currency !== payment.currency
   ) {
-    throw new PricingError(
-      "PAYMENT_MISMATCH",
-      "Payment does not match this order",
-      400,
-    );
+    throw new PricingError("PAYMENT_MISMATCH", MESSAGES.PAYMENT.MISMATCH, 400);
   }
   let current = rp;
   if (current.status === "authorized")

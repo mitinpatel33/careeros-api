@@ -2,6 +2,9 @@ const crypto = require("crypto");
 const { User } = require("../models/user.model");
 const { fetchFullProfileByUserId } = require("./candidateProfile.controller");
 const { asyncHandler } = require("../utils/asyncHandler");
+const { MESSAGES } = require("../constants/messages");
+
+const { PROFILE } = MESSAGES;
 
 // theme colour of each resume template (same values as `accent` in registry.tsx)
 const TEMPLATE_ACCENTS = {
@@ -310,16 +313,19 @@ const buildView = (profile) => {
   };
 };
 
-const notFound = (res) =>
+// this route serves a web page, so errors are sent as HTML, not JSON
+const htmlError = (res, status, title, message) =>
   res
-    .status(404)
+    .status(status)
     .type("html")
     .send(
-      '<!doctype html><meta charset="utf-8"><title>Not found</title><p>This resume is not available.</p>',
+      `<!doctype html><meta charset="utf-8"><title>${title}</title><p>${message}</p>`,
     );
+const notFound = (res) =>
+  htmlError(res, 404, "Not found", PROFILE.PUBLIC_NOT_FOUND);
 
 // GET /resume/:slug  (no login). Always reads current data, so the page is "live".
-exports.renderPublicResume = asyncHandler(async (req, res) => {
+const showResume = async (req, res) => {
   const slug = String(req.params.slug).trim().toLowerCase();
 
   const user = await User.findOne({
@@ -345,7 +351,22 @@ exports.renderPublicResume = asyncHandler(async (req, res) => {
       "img-src 'self' data: https: http:",
     ].join("; "),
   });
-  res.render("resume", { resume, nonce });
+  res.render("resume", { resume, nonce }, (error, html) => {
+    if (error) {
+      console.error("[renderPublicResume]", error);
+      return htmlError(res, 500, "Error", PROFILE.PUBLIC_ERROR);
+    }
+    return res.send(html);
+  });
+};
+
+exports.renderPublicResume = asyncHandler(async (req, res) => {
+  try {
+    await showResume(req, res);
+  } catch (error) {
+    console.error("[renderPublicResume]", error);
+    htmlError(res, 500, "Error", PROFILE.PUBLIC_ERROR);
+  }
 });
 
 exports.buildView = buildView;

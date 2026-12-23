@@ -31,6 +31,41 @@ const {
   DATE_FIELD_NAMES,
   PROFESSIONS,
 } = require("../config/profileSteps.js");
+const { MESSAGES } = require("../constants/messages");
+const Subscription = require("../models/Subscription");
+const { canUse } = require("../config/templates");
+
+const { PROFILE, RESUME, BUILDER } = MESSAGES;
+const MAX_RECORDS = 100;
+
+const assertLimit = (items) => {
+  if (items.length > MAX_RECORDS)
+    throw appError(PROFILE.TOO_MANY_RECORDS(MAX_RECORDS), 400);
+};
+
+const assertTemplateAllowed = async (userId, templateId) => {
+  if (templateId === undefined) return;
+  const sub = await Subscription.effective(userId);
+  if (typeof templateId !== "string" || !canUse(sub.plan, templateId))
+    throw appError(BUILDER.TEMPLATE_LOCKED, 403);
+};
+
+// friendly names used in messages; other sections are humanized from their key
+const SECTION_LABELS = {
+  personal: "Personal details",
+  contact: "Contact details",
+  social: "Social links",
+  educations: "Education",
+  experiences: "Experience",
+  cmaMembership: "CMA membership",
+  caMembership: "CA membership",
+};
+const labelOf = (key) =>
+  SECTION_LABELS[key] ||
+  key
+    .replace(/([A-Z])/g, " $1")
+    .toLowerCase()
+    .replace(/^./, (c) => c.toUpperCase());
 
 const singleSectionModels = {
   personal: ProfilePersonalInfo,
@@ -74,7 +109,7 @@ const sanitizeBody = (section, body) => {
 
 const assertId = (id, section) => {
   if (!mongoose.isValidObjectId(id))
-    throw appError(`${section} record not found.`, 404);
+    throw appError(PROFILE.NOT_FOUND(labelOf(section)), 404);
 };
 
 const readSection = (key, userId) =>
@@ -143,11 +178,9 @@ const normalizeSlug = (slug) =>
     .toLowerCase();
 
 const slugError = (slug) => {
-  if (!slug || slug.length < 3 || slug.length > 30)
-    return "Slug must be 3-30 characters.";
-  if (!/^[a-z0-9-]+$/.test(slug))
-    return "Only lowercase letters, numbers, and hyphens.";
-  if (RESERVED_SLUGS.has(slug)) return "This URL is reserved.";
+  if (!slug || slug.length < 3 || slug.length > 30) return PROFILE.SLUG_LENGTH;
+  if (!/^[a-z0-9-]+$/.test(slug)) return PROFILE.SLUG_CHARS;
+  if (RESERVED_SLUGS.has(slug)) return PROFILE.SLUG_RESERVED;
   return null;
 };
 
@@ -156,7 +189,7 @@ const slugError = (slug) => {
 exports.getProfessionSetup = asyncHandler(async (req, res) => {
   const setting = await getUserSetting(req.user._id);
   const profession = setting?.profession ?? null;
-  return successResponse(res, "Profession fetched successfully.", {
+  return successResponse(res, PROFILE.PROFESSION_FETCHED, {
     profession,
     selectedSteps: profession
       ? sanitizeSelection(profession, setting.selectedSteps)
@@ -168,7 +201,7 @@ exports.getProfessionSetup = asyncHandler(async (req, res) => {
 // Deselecting a step only hides it - the saved data is kept, so re-selecting restores it.
 exports.saveProfessionSetup = asyncHandler(async (req, res) => {
   const { profession, selectedSteps } = req.body ?? {};
-  if (!PROFESSIONS[profession]) throw appError("Invalid profession.", 400);
+  if (!PROFESSIONS[profession]) throw appError(PROFILE.INVALID_PROFESSION, 400);
 
   const steps = sanitizeSelection(profession, selectedSteps);
   await ProfileSetting.updateOne(
@@ -177,7 +210,7 @@ exports.saveProfessionSetup = asyncHandler(async (req, res) => {
     { upsert: true, runValidators: true, setDefaultsOnInsert: true },
   );
 
-  return successResponse(res, "Profession saved successfully.", {
+  return successResponse(res, PROFILE.PROFESSION_SAVED, {
     profession,
     selectedSteps: steps,
   });
@@ -189,11 +222,13 @@ exports.getSingleSection = (section) =>
     const data = await singleSectionModels[section]
       .findOne({ userId: req.user._id })
       .lean();
-    return successResponse(res, `${section} fetched successfully.`, data);
+    return successResponse(res, PROFILE.FETCHED(labelOf(section)), data);
   });
 
 exports.saveSingleSection = (section) =>
   asyncHandler(async (req, res) => {
+    if (section === "settings")
+      await assertTemplateAllowed(req.user._id, req.body?.templateId);
     const data = await singleSectionModels[section]
       .findOneAndUpdate(
         { userId: req.user._id },
@@ -206,13 +241,16 @@ exports.saveSingleSection = (section) =>
         },
       )
       .lean();
-    return successResponse(res, `${section} saved successfully.`, data);
+    return successResponse(res, PROFILE.SAVED(labelOf(section)), data);
   });
 
 exports.deleteSingleSection = (section) =>
   asyncHandler(async (req, res) => {
-    await singleSectionModels[section].deleteOne({ userId: req.user._id });
-    return successResponse(res, `${section} deleted successfully.`, null);
+    const { deletedCount } = await singleSectionModels[section].deleteOne({
+      userId: req.user._id,
+    });
+    if (!deletedCount) throw appError(PROFILE.NOT_FOUND(labelOf(section)), 404);
+    return successResponse(res, PROFILE.DELETED(labelOf(section)), null);
   });
 
 /* ------------------------------ collections ------------------------------ */
@@ -222,7 +260,7 @@ exports.getCollection = (section) =>
       .find({ userId: req.user._id })
       .sort(LIST_SORT)
       .lean();
-    return successResponse(res, `${section} fetched successfully.`, data);
+    return successResponse(res, PROFILE.FETCHED(labelOf(section)), data);
   });
 
 exports.getCollectionById = (section) =>
@@ -231,8 +269,8 @@ exports.getCollectionById = (section) =>
     const data = await collectionSectionModels[section]
       .findOne({ _id: req.params.id, userId: req.user._id })
       .lean();
-    if (!data) throw appError(`${section} record not found.`, 404);
-    return successResponse(res, `${section} fetched successfully.`, data);
+    if (!data) throw appError(PROFILE.NOT_FOUND(labelOf(section)), 404);
+    return successResponse(res, PROFILE.FETCHED(labelOf(section)), data);
   });
 
 exports.saveCollection = (section) =>
@@ -248,15 +286,17 @@ exports.saveCollection = (section) =>
         { $set: clean(req.body) },
         { returnDocument: "after", runValidators: true },
       ).lean();
-      if (!data) throw appError(`${section} record not found.`, 404);
-      return successResponse(res, `${section} saved successfully.`, data);
+      if (!data) throw appError(PROFILE.NOT_FOUND(labelOf(section)), 404);
+      return successResponse(res, PROFILE.SAVED(labelOf(section)), data);
     }
 
     // replace the whole list
-    if (!Array.isArray(req.body))
-      throw appError("An array of records is required.", 400);
+    if (!Array.isArray(req.body)) throw appError(PROFILE.ARRAY_REQUIRED, 400);
+    if (!req.body.every((item) => item && typeof item === "object"))
+      throw appError(PROFILE.INVALID_RECORD, 400);
+    assertLimit(req.body);
     const data = await replaceCollection(Model, userId, req.body);
-    return successResponse(res, `${section} saved successfully.`, data);
+    return successResponse(res, PROFILE.SAVED(labelOf(section)), data);
   });
 
 exports.deleteCollection = (section) =>
@@ -266,8 +306,8 @@ exports.deleteCollection = (section) =>
       _id: req.params.id,
       userId: req.user._id,
     });
-    if (!deletedCount) throw appError(`${section} record not found.`, 404);
-    return successResponse(res, `${section} deleted successfully.`, null);
+    if (!deletedCount) throw appError(PROFILE.NOT_FOUND(labelOf(section)), 404);
+    return successResponse(res, PROFILE.DELETED(labelOf(section)), null);
   });
 
 /* ------------------------------ completion ------------------------------ */
@@ -292,7 +332,7 @@ exports.getCompletion = asyncHandler(async (req, res) => {
     }
   });
 
-  return successResponse(res, "Completion fetched successfully.", {
+  return successResponse(res, PROFILE.COMPLETION_FETCHED, {
     completionPercentage: total ? Math.round((done / total) * 100) : 0,
     completedSteps,
   });
@@ -362,7 +402,11 @@ exports.checkSlug = asyncHandler(async (req, res) => {
     profileSlug: slug,
     _id: { $ne: req.user._id },
   });
-  res.json({ available: !taken });
+  res.json({
+    success: true,
+    message: taken ? PROFILE.SLUG_TAKEN : PROFILE.SLUG_AVAILABLE,
+    available: !taken,
+  });
 });
 
 exports.publishProfile = asyncHandler(async (req, res) => {
@@ -374,8 +418,16 @@ exports.publishProfile = asyncHandler(async (req, res) => {
 
   // never publish an empty page
   if (!(await ProfilePersonalInfo.exists({ userId }))) {
-    throw appError("Complete the Personal step before publishing.", 400);
+    throw appError(PROFILE.PERSONAL_REQUIRED, 400);
   }
+
+  // the same rules the AI builder shows, enforced here so the API can't skip them
+  // (required here, not at the top, to avoid a circular import)
+  const { snapshot } = require("../services/aiBuilder.service");
+  const snap = await snapshot(userId);
+  const gate = snap.permissions.publish;
+  if (!gate.allowed)
+    throw appError(BUILDER[gate.code] || BUILDER.NOT_ALLOWED, 403);
 
   const fullUrl = publicUrl(req, slug);
   const publishedAt = new Date();
@@ -397,7 +449,7 @@ exports.publishProfile = asyncHandler(async (req, res) => {
     if (e.code === 11000) {
       return res
         .status(400)
-        .json({ success: false, message: "This URL is already taken." });
+        .json({ success: false, message: PROFILE.SLUG_TAKEN });
     }
     throw e;
   }
@@ -405,7 +457,7 @@ exports.publishProfile = asyncHandler(async (req, res) => {
 
   res.json({
     success: true,
-    message: "Resume published!",
+    message: PROFILE.PUBLISHED,
     url: fullUrl,
     data: {
       profileSlug: slug,
@@ -423,7 +475,7 @@ exports.unpublishProfile = asyncHandler(async (req, res) => {
     User.updateOne({ _id: userId }, { $set: { isPublished: false } }),
     syncSetting(userId, false),
   ]);
-  return successResponse(res, "Resume unpublished.", null);
+  return successResponse(res, PROFILE.UNPUBLISHED, null);
 });
 
 /* ------------------------------ publish status ------------------------------ */
@@ -436,7 +488,7 @@ exports.getPublishStatus = asyncHandler(async (req, res) => {
   const slug = user?.profileSlug || null;
   const isPublished = Boolean(user?.isPublished && slug);
 
-  return successResponse(res, "Publish status fetched successfully.", {
+  return successResponse(res, PROFILE.PUBLISH_STATUS_FETCHED, {
     profileSlug: slug,
     isPublished,
     // built from the CURRENT domain, so changing RESUME_DOMAIN never leaves stale links
@@ -478,7 +530,7 @@ exports.getProfileSections = asyncHandler(async (req, res) => {
 
   return successResponse(
     res,
-    "Sections fetched successfully.",
+    PROFILE.SECTIONS_FETCHED,
     Object.fromEntries(entries),
   );
 });
@@ -486,9 +538,7 @@ exports.getProfileSections = asyncHandler(async (req, res) => {
 /* ------------------------------ resume import ------------------------------ */
 exports.importResume = asyncHandler(async (req, res) => {
   if (!req.file)
-    return res
-      .status(400)
-      .json({ success: false, message: "No file uploaded." });
+    return res.status(400).json({ success: false, message: RESUME.NO_FILE });
 
   const rawText = await extractTextFromBuffer(
     req.file.buffer,
@@ -498,7 +548,7 @@ exports.importResume = asyncHandler(async (req, res) => {
 
   res.status(200).json({
     success: true,
-    message: "Resume parsed successfully",
+    message: RESUME.PARSED,
     data: parsedData,
   });
 });
@@ -527,6 +577,15 @@ exports.bulkSaveProfile = asyncHandler(async (req, res) => {
   const userId = req.user._id;
   const payload = normalizePayloadDates(req.body) || {};
 
+  Object.keys(collectionSectionModels).forEach((key) => {
+    if (Array.isArray(payload[key])) assertLimit(payload[key]);
+  });
+  if (payload.settings)
+    await assertTemplateAllowed(
+      userId,
+      payload.settings.templateId || undefined,
+    );
+
   // 1) Validate every list in memory before touching the DB.
   //    Empty lists are skipped: a resume without "projects" must not delete saved projects.
   const lists = await Promise.all(
@@ -550,6 +609,9 @@ exports.bulkSaveProfile = asyncHandler(async (req, res) => {
     singles.map(([Model, data]) => new Model({ ...data, userId }).validate()),
   );
 
+  if (!singles.length && !lists.length)
+    throw appError(PROFILE.NOTHING_TO_SAVE, 400);
+
   // 3) Write only after all single and list sections pass validation.
   await Promise.all([
     ...singles.map(([Model, data]) =>
@@ -562,9 +624,5 @@ exports.bulkSaveProfile = asyncHandler(async (req, res) => {
     ...lists.map(([Model, docs]) => writeDocs(Model, userId, docs)),
   ]);
 
-  return successResponse(
-    res,
-    "Full profile imported and saved successfully.",
-    null,
-  );
+  return successResponse(res, PROFILE.BULK_SAVED, null);
 });

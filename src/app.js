@@ -21,6 +21,7 @@ const compression = require("compression");
 const paymentRoutes = require("./routes/payment.routes");
 const { razorpayWebhook } = require("./controllers/payment.controller"); 
 const aiBuilderRoutes = require("./routes/aiBuilder.routes");
+const security = require("./middlewares/security.middleware");
 
 const app = express();
 

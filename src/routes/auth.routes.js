@@ -5,6 +5,7 @@ const {
   refreshToken,
   logout,
 } = require("../controllers/auth.controller");
+const { authLimiter } = require("../middlewares/security.middleware");
 
 const router = express.Router();
 
@@ -41,7 +42,7 @@ const router = express.Router();
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-router.post("/signup", security.authLimiter, signup);
+router.post("/signup", authLimiter, signup);
 
 /**
  * @swagger
@@ -76,7 +77,7 @@ router.post("/signup", security.authLimiter, signup);
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-router.post("/login",security.authLimiter, login);
+router.post("/login", authLimiter, login);
 
 /**
  * @swagger

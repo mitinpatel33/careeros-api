@@ -14,13 +14,14 @@ const profileRoutes = require("./routes/profile.routes");
 const publicRoutes = require("./routes/public-resume.routes");
 const aiRoutes = require("./routes/ai.routes");
 const interviewRoutes = require("./routes/interview.routes");
-const { errorHandler, notFound } = require("./middlewares/error.middleware");
+const { notFound, errorHandler } = require("./middlewares/error.middleware");
 const { setupSwagger } = require("../swagger");
 const httpLogger = require("./middlewares/httpLogger.middleware");
 const compression = require("compression");
 const paymentRoutes = require("./routes/payment.routes");
 const { razorpayWebhook } = require("./controllers/payment.controller"); 
 const aiBuilderRoutes = require("./routes/aiBuilder.routes");
+const security = require("./middlewares/security.middleware");
 
 const app = express();
 
@@ -44,6 +45,8 @@ app.use(async (req, res, next) => {
     next(error);
   }
 });
+
+app.use(security.securityHeaders, security.corsGuard, security.apiLimiter);
 
 // Configure CORS for dynamic environments (Local + Vercel Preview/Prod)
 const allowedOrigins = [
@@ -92,9 +95,10 @@ app.post(
 );
 
 app.use(compression());
-app.use(express.json({ limit: "10mb" }));
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 app.use(cookieParser());
+app.use(security.blockOperators);
 
 // Logging middleware
 app.use(httpLogger);

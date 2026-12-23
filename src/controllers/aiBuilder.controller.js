@@ -3,18 +3,17 @@ const { exportResume, FORMATS } = require("../services/resumeExport.service");
 const { successResponse, errorResponse } = require("../utils/apiResponse");
 const { asyncHandler } = require("../utils/asyncHandler");
 const { appError } = require("../utils/appError");
+const { MESSAGES } = require("../constants/messages");
 
-const MESSAGES = {
-  PROFILE_EMPTY:
-    "Add your basic details first. I couldn't find enough usable information yet.",
-  PROFILE_INCOMPLETE: "Complete the missing sections first.",
-  PLAN_REQUIRED: "This needs a higher plan.",
-};
+const { BUILDER, RESUME } = MESSAGES;
+
+const { canUse } = require("../config/templates");
+
 const FORMAT_SET = new Set(FORMATS);
 const RE_TEMPLATE_ID = /^[a-z0-9-]{1,40}$/;
 
 const denied = (res, gate, snap) =>
-  errorResponse(res, MESSAGES[gate.code] || "Not allowed", 403, [
+  errorResponse(res, BUILDER[gate.code] || BUILDER.NOT_ALLOWED, 403, [
     {
       code: gate.code,
       requiredPlan: gate.requiredPlan,
@@ -27,7 +26,7 @@ exports.getSession = asyncHandler(async (req, res) => {
   res.set("Cache-Control", "no-store");
   return successResponse(
     res,
-    "AI session",
+    BUILDER.SESSION_FETCHED,
     await svc.getSession(req.user._id, req.user),
   );
 });
@@ -35,7 +34,7 @@ exports.getSession = asyncHandler(async (req, res) => {
 exports.start = asyncHandler(async (req, res) =>
   successResponse(
     res,
-    "AI session started",
+    BUILDER.SESSION_STARTED,
     await svc.start(req.user._id, req.user, req.body?.mode),
     201,
   ),
@@ -44,7 +43,7 @@ exports.start = asyncHandler(async (req, res) =>
 exports.message = asyncHandler(async (req, res) =>
   successResponse(
     res,
-    "OK",
+    BUILDER.MESSAGE_PROCESSED,
     await svc.message(req.user._id, req.user, req.body),
   ),
 );
@@ -52,7 +51,7 @@ exports.message = asyncHandler(async (req, res) =>
 exports.reset = asyncHandler(async (req, res) =>
   successResponse(
     res,
-    "AI session restarted",
+    BUILDER.SESSION_RESTARTED,
     await svc.start(req.user._id, req.user, "fresh"),
     201,
   ),
@@ -60,32 +59,42 @@ exports.reset = asyncHandler(async (req, res) =>
 
 exports.review = asyncHandler(async (req, res) => {
   res.set("Cache-Control", "no-store");
-  return successResponse(res, "Review", await svc.review(req.user._id));
+  return successResponse(
+    res,
+    BUILDER.REVIEW_FETCHED,
+    await svc.review(req.user._id),
+  );
 });
 
 exports.resumeData = asyncHandler(async (req, res) => {
   res.set("Cache-Control", "no-store");
   return successResponse(
     res,
-    "Resume data",
+    BUILDER.RESUME_DATA_FETCHED,
     await svc.resumeData(req.user._id),
   );
 });
 
 exports.templates = asyncHandler(async (req, res) => {
   res.set("Cache-Control", "no-store");
-  return successResponse(res, "Templates", await svc.templates(req.user._id));
+  return successResponse(
+    res,
+    BUILDER.TEMPLATES_FETCHED,
+    await svc.templates(req.user._id),
+  );
 });
 
 exports.setTemplate = asyncHandler(async (req, res) => {
   const { templateId } = req.body || {};
   if (typeof templateId !== "string" || !RE_TEMPLATE_ID.test(templateId))
-    throw appError("Invalid template.", 400);
+    throw appError(BUILDER.INVALID_TEMPLATE, 400);
   const snap = await svc.snapshot(req.user._id);
   if (!snap.permissions.templates.allowed)
     return denied(res, snap.permissions.templates, snap);
+  if (!canUse(snap.subscription.plan, templateId))
+    throw appError(BUILDER.TEMPLATE_LOCKED, 403);
   await svc.saveTemplate(req.user._id, templateId);
-  return successResponse(res, "Template saved", { templateId });
+  return successResponse(res, BUILDER.TEMPLATE_SAVED, { templateId });
 });
 
 exports.ensureReady = asyncHandler(async (req, res, next) => {
@@ -107,8 +116,7 @@ exports.ensureReady = asyncHandler(async (req, res, next) => {
 
 exports.exportResume = asyncHandler(async (req, res) => {
   const { format } = req.params;
-  if (!FORMAT_SET.has(format))
-    throw appError("Format must be pdf or docx.", 400);
+  if (!FORMAT_SET.has(format)) throw appError(RESUME.INVALID_FORMAT, 400);
   const snap = await svc.snapshot(req.user._id);
   const gate = snap.permissions.download[format];
   if (!gate.allowed) return denied(res, gate, snap);

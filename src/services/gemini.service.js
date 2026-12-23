@@ -1,6 +1,8 @@
 // services/gemini.service.js
 const { GoogleGenAI } = require("@google/genai");
 const NodeCache = require("node-cache");
+const { appError } = require("../utils/appError");
+const { MESSAGES } = require("../constants/messages");
 
 // --- Configuration ---
 const API_KEY = process.env.GEMINI_API_KEY;
@@ -8,7 +10,7 @@ if (!API_KEY) {
   throw new Error("GEMINI_API_KEY is missing from environment variables");
 }
 
-const PRIMARY_MODEL = (process.env.GEMINI_MODEL || "gemini-3.5-flash")
+const PRIMARY_MODEL = (process.env.GEMINI_MODEL || "gemini-2.5-flash")
   .split(" ")[0]
   .trim();
 const FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS || "")
@@ -178,12 +180,15 @@ async function generateContent(prompt, params = {}, parseJson = true) {
   }
 
   const status = _getErrorStatus(lastError);
-  const customError = new Error(
+  // the technical reason goes to the log only; users get a clean message
+  console.error(
     `AI service failed after ${totalAttempts} attempts: ${lastError?.message || "Unknown error"}`,
   );
-  customError.statusCode =
-    status === 503 || status === 429 || status === 504 ? status : 502;
-  throw customError;
+  const busy = lastError ? _isRetryableError(lastError) : false;
+  throw appError(
+    busy ? MESSAGES.AI.BUSY : MESSAGES.AI.FAILED,
+    busy ? (status === 429 ? 429 : 503) : 502,
+  );
 }
 
 module.exports = { generateContent };

@@ -1,4 +1,5 @@
 const bcrypt = require("bcrypt"); // native, ~4x faster than bcryptjs
+const crypto = require("crypto");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
 const { generateAccessToken, generateRefreshToken } = require("../utils/token");
@@ -7,6 +8,9 @@ const { asyncHandler } = require("../utils/asyncHandler");
 const { appError } = require("../utils/appError");
 const { successResponse } = require("../utils/apiResponse");
 const { verifyGoogle, verifyFacebook } = require("../utils/socialAuth");
+const { MESSAGES } = require("../constants/messages");
+
+const { AUTH } = MESSAGES;
 
 const BCRYPT_ROUNDS = 10;
 // roles a visitor may pick for themselves
@@ -23,25 +27,36 @@ const buildAuthResponse = (user, accessToken) => ({
   token: accessToken,
 });
 
+// only the hash is saved, so a leaked database cannot be used to log in
+const hashToken = (token) =>
+  crypto.createHash("sha256").update(String(token)).digest("hex");
+
+const cookieOptions = () => ({
+  httpOnly: true,
+  secure: process.env.NODE_ENV === "production",
+  sameSite: "strict",
+});
+
 const setRefreshCookie = (res, refreshToken) =>
   res.cookie("refreshToken", refreshToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "strict",
+    ...cookieOptions(),
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
 
 // Mongoose doc with changes / new -> save(); plain or unchanged -> one cheap updateOne
 const persistRefreshToken = (user, refreshToken) => {
   if (typeof user.save === "function" && (user.isNew || user.isModified())) {
-    user.refreshToken = refreshToken;
+    user.refreshToken = hashToken(refreshToken);
     return user.save();
   }
-  return User.updateOne({ _id: user._id }, { $set: { refreshToken } });
+  return User.updateOne(
+    { _id: user._id },
+    { $set: { refreshToken: hashToken(refreshToken) } },
+  );
 };
 
 const issueSession = async (res, user, message, status = 200) => {
-  if (!user.isActive) throw appError("User account is inactive.", 400);
+  if (!user.isActive) throw appError(AUTH.INACTIVE, 400);
 
   const accessToken = generateAccessToken(user);
   const refreshToken = generateRefreshToken(user);
@@ -59,19 +74,20 @@ const issueSession = async (res, user, message, status = 200) => {
 
 /* ------------------------------- signup ------------------------------- */
 exports.signup = asyncHandler(async (req, res) => {
-  const { firstName, lastName, email, password, registrationType } = req.body;
+  const { firstName, lastName, email, password, registrationType } =
+    req.body || {};
 
   if (!firstName || !lastName || !email || !password || !registrationType) {
-    throw appError("Required fields are missing.", 400);
+    throw appError(AUTH.REQUIRED_FIELDS, 400);
   }
   if (!SIGNUP_ROLES.includes(registrationType)) {
-    throw appError("Invalid registration type.", 400);
+    throw appError(AUTH.INVALID_REGISTRATION_TYPE, 400);
   }
   if (typeof email !== "string" || typeof password !== "string") {
-    throw appError("Invalid email or password.", 400);
+    throw appError(AUTH.INVALID_CREDENTIAL_FORMAT, 400);
   }
   if (password.length < 6) {
-    throw appError("Password must be at least 6 characters.", 400);
+    throw appError(AUTH.PASSWORD_SHORT, 400);
   }
 
   const normalizedEmail = email.toLowerCase().trim();
@@ -81,7 +97,7 @@ exports.signup = asyncHandler(async (req, res) => {
     User.exists({ email: normalizedEmail }),
     bcrypt.hash(password, BCRYPT_ROUNDS),
   ]);
-  if (existing) throw appError("Email already exists.", 400);
+  if (existing) throw appError(AUTH.EMAIL_EXISTS, 400);
 
   // pre-generate _id so tokens can be signed before the single insert (no second save)
   const _id = new mongoose.Types.ObjectId();
@@ -97,17 +113,17 @@ exports.signup = asyncHandler(async (req, res) => {
     passwordHash,
     role: registrationType,
     isActive: true,
-    refreshToken,
+    refreshToken: hashToken(refreshToken),
   }).catch((error) => {
     // two signups with the same email at once: the unique index rejects the second
-    if (error.code === 11000) throw appError("Email already exists.", 400);
+    if (error.code === 11000) throw appError(AUTH.EMAIL_EXISTS, 400);
     throw error;
   });
 
   setRefreshCookie(res, refreshToken);
   return successResponse(
     res,
-    "Signup successfully.",
+    AUTH.SIGNUP_SUCCESS,
     buildAuthResponse(user, accessToken),
     201,
   );
@@ -115,21 +131,34 @@ exports.signup = asyncHandler(async (req, res) => {
 
 /* --------------------------- social login ---------------------------- */
 const socialLogin = async (res, provider, token) => {
-  if (!token) throw appError("Social token is required.", 400);
+  if (!token) throw appError(AUTH.SOCIAL_TOKEN_REQUIRED, 400);
 
-  const profile =
-    provider === "google"
-      ? await verifyGoogle(token)
-      : await verifyFacebook(token);
+  let profile;
+  try {
+    profile =
+      provider === "google"
+        ? await verifyGoogle(token)
+        : await verifyFacebook(token);
+  } catch (error) {
+    console.error(`[socialLogin:${provider}]`, error.message);
+    const status = error.statusCode || error.status;
+    if (status >= 400 && status < 500) throw error;
+    throw appError(AUTH.SOCIAL_FAILED, 401);
+  }
+  if (!profile?.providerId) throw appError(AUTH.SOCIAL_FAILED, 401);
   const idField = provider === "google" ? "googleId" : "facebookId";
 
   // one query instead of two sequential ones
   let user = await User.findOne({
-    $or: [{ [idField]: profile.providerId }, { email: profile.email }],
+    $or: [
+      { [idField]: profile.providerId },
+      ...(profile.email ? [{ email: profile.email }] : []),
+    ],
   });
 
   let isNew = false;
   if (!user) {
+    if (!profile.email) throw appError(AUTH.SOCIAL_NO_EMAIL, 400);
     isNew = true;
     user = new User({
       firstName: profile.firstName,
@@ -141,26 +170,29 @@ const socialLogin = async (res, provider, token) => {
     });
   }
 
+  if (user[idField] && user[idField] !== profile.providerId)
+    throw appError(AUTH.SOCIAL_FAILED, 401);
   if (!user[idField]) user[idField] = profile.providerId;
   if (!user.avatar && profile.avatar) user.avatar = profile.avatar;
 
   return issueSession(
     res,
     user,
-    isNew ? "Signup successfully." : "Login successfully.",
+    isNew ? AUTH.SIGNUP_SUCCESS : AUTH.LOGIN_SUCCESS,
     isNew ? 201 : 200,
   );
 };
 
 /* ------------------------------- login -------------------------------- */
 exports.login = asyncHandler(async (req, res) => {
-  const { email, password, provider = "email", token } = req.body;
+  const { email, password, provider = "email", token } = req.body || {};
 
   if (provider === "google" || provider === "facebook") {
     return socialLogin(res, provider, token);
   }
-  if (!email || !password)
-    throw appError("Email and password are required.", 400);
+  if (!email || !password) throw appError(AUTH.LOGIN_REQUIRED_FIELDS, 400);
+  if (typeof email !== "string" || typeof password !== "string")
+    throw appError(AUTH.INVALID_CREDENTIAL_FORMAT, 400);
 
   // lean + only needed fields; uses the unique email index
   const user = await User.findOne({ email: email.toLowerCase().trim() })
@@ -173,30 +205,34 @@ exports.login = asyncHandler(async (req, res) => {
     user?.passwordHash || DUMMY_HASH,
   );
   if (!user || !user.passwordHash || !isValid) {
-    throw appError("Invalid email or password.", 401);
+    throw appError(AUTH.INVALID_CREDENTIALS, 401);
   }
 
-  return issueSession(res, user, "Login successfully.");
+  return issueSession(res, user, AUTH.LOGIN_SUCCESS);
 });
 
 /* ---------------------------- refresh token ---------------------------- */
 exports.refreshToken = asyncHandler(async (req, res) => {
-  const refreshToken = req.body.refreshToken || req.cookies?.refreshToken;
-  if (!refreshToken) throw appError("Refresh token is required.", 400);
+  const refreshToken = req.body?.refreshToken || req.cookies?.refreshToken;
+  if (!refreshToken) throw appError(AUTH.REFRESH_REQUIRED, 400);
 
   let decoded;
   try {
     decoded = jwt.verify(refreshToken, process.env.JWT_REFRESH_SECRET);
   } catch {
-    throw appError("Invalid refresh token.", 401);
+    throw appError(AUTH.REFRESH_INVALID, 401);
   }
 
   const user = await User.findById(decoded.userId)
     .select(`+refreshToken ${SESSION_FIELDS}`)
     .lean();
 
-  if (!user || !user.isActive || user.refreshToken !== refreshToken) {
-    throw appError("Invalid refresh token.", 401);
+  if (
+    !user ||
+    !user.isActive ||
+    user.refreshToken !== hashToken(refreshToken)
+  ) {
+    throw appError(AUTH.REFRESH_INVALID, 401);
   }
 
   const accessToken = generateAccessToken(user);
@@ -205,23 +241,26 @@ exports.refreshToken = asyncHandler(async (req, res) => {
   setRefreshCookie(res, newRefreshToken);
   await User.updateOne(
     { _id: user._id },
-    { $set: { refreshToken: newRefreshToken } },
+    { $set: { refreshToken: hashToken(newRefreshToken) } },
   );
 
   return successResponse(
     res,
-    "Token refreshed successfully.",
+    AUTH.REFRESH_SUCCESS,
     buildAuthResponse(user, accessToken),
   );
 });
 
 /* ------------------------------- logout -------------------------------- */
 exports.logout = asyncHandler(async (req, res) => {
-  const refreshToken = req.body.refreshToken || req.cookies?.refreshToken;
-  if (!refreshToken) throw appError("Refresh token is required.", 400);
+  const refreshToken = req.body?.refreshToken || req.cookies?.refreshToken;
+  if (!refreshToken) throw appError(AUTH.REFRESH_REQUIRED, 400);
 
-  await User.updateOne({ refreshToken }, { $set: { refreshToken: null } });
-  res.clearCookie("refreshToken");
+  await User.updateOne(
+    { refreshToken: hashToken(refreshToken) },
+    { $set: { refreshToken: null } },
+  );
+  res.clearCookie("refreshToken", cookieOptions());
 
-  return successResponse(res, "Logout successfully.", null);
+  return successResponse(res, AUTH.LOGOUT_SUCCESS, null);
 });

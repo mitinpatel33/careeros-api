@@ -6,6 +6,7 @@ const {
   verifyResetOtp,
   resetPassword,
 } = require("../controllers/passwordReset.controller");
+const { securityHeaders } = require("../middlewares/security.middleware");
 
 const otpLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -18,8 +19,8 @@ const otpLimiter = rateLimit({
   },
 });
 
-router.post("/forgot-password", otpLimiter, forgotPassword);
-router.post("/verify-otp", otpLimiter, verifyResetOtp);
+router.post("/forgot-password", securityHeaders.otpLimiter, otpLimiter, forgotPassword);
+router.post("/verify-otp",  otpLimiter, verifyResetOtp);
 router.post("/reset-password", otpLimiter, resetPassword);
 
 module.exports = router;

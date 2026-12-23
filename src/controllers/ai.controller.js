@@ -6,25 +6,32 @@ const {
 } = require("../models/candidate-profile.model");
 const { successResponse, errorResponse } = require("../utils/apiResponse");
 const { generateContent } = require("../services/gemini.service");
-const logger = require("../utils/logger");
+const { sendError } = require("../utils/handleError");
+const { MESSAGES } = require("../constants/messages");
+
+const { AI } = MESSAGES;
 
 // --- Validation schemas ---
-const suggestSkillsSchema = Joi.object({
-  jobTitle: Joi.string().trim().default("Software Developer"),
-});
+const jobTitle = Joi.string().trim().max(80).default("Software Developer");
+
+const suggestSkillsSchema = Joi.object({ jobTitle });
 
 const enhanceDescriptionSchema = Joi.object({
-  text: Joi.string().min(1).required(),
+  text: Joi.string().trim().max(2000).required().messages({
+    "any.required": AI.TEXT_REQUIRED,
+    "string.empty": AI.TEXT_REQUIRED,
+    "string.base": AI.TEXT_REQUIRED,
+  }),
 });
 
-const suggestSocialSchema = Joi.object({
-  jobTitle: Joi.string().trim().default("Software Developer"),
-});
+const suggestSocialSchema = Joi.object({ jobTitle });
 
 const suggestCertificateSchema = Joi.object({
-  jobTitle: Joi.string().trim().default("Software Developer"),
-  skills: Joi.array().items(Joi.string()),
+  jobTitle,
+  skills: Joi.array().items(Joi.string().max(60)).max(50),
 });
+
+const validate = (schema, body) => schema.validate(body || {});
 
 const PROMPTS = {
   SUMMARY: (jobTitle, skillList, expYears) =>
@@ -79,89 +86,86 @@ exports.generateSummary = async (req, res) => {
 
     const parsed = await generateContent(prompt, {}, true);
     if (parsed && parsed.professionalSummary) {
-      return successResponse(res, "Summary fetched successfully.", parsed);
+      return successResponse(res, AI.SUMMARY_SUCCESS, parsed);
     }
 
-    return successResponse(res, "Summary fetched (raw).", {
-      professionalSummary:
-        typeof parsed === "string" ? parsed : parsed?.raw || "",
+    const raw = typeof parsed === "string" ? parsed : parsed?.raw || "";
+    if (!raw) return errorResponse(res, AI.SUMMARY_FAILED, 502);
+
+    return successResponse(res, AI.SUMMARY_RAW, {
+      professionalSummary: raw,
       careerObjective: "",
     });
   } catch (error) {
-    logger.error("generateSummary error:", error);
-    return errorResponse(
-      res,
-      error.message || "Failed to generate summary",
-      500,
-    );
+    return sendError(res, error, AI.SUMMARY_FAILED, "generateSummary");
   }
 };
 
 exports.suggestSkills = async (req, res) => {
   try {
-    const { error, value } = suggestSkillsSchema.validate(req.body);
+    const { error, value } = validate(suggestSkillsSchema, req.body);
     if (error) return errorResponse(res, error.details[0].message, 400);
 
     const { jobTitle } = value;
     const prompt = PROMPTS.SKILLS(jobTitle);
     const parsed = await generateContent(prompt, { jobTitle }, true);
 
-    if (Array.isArray(parsed)) {
-      return successResponse(res, "Skills suggested successfully.", parsed);
-    }
+    const skills = Array.isArray(parsed)
+      ? parsed
+      : (parsed?.raw || "")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
 
-    const skills = (parsed?.raw || "")
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    return successResponse(res, "Skills suggested (fallback).", skills);
+    return successResponse(
+      res,
+      skills.length ? AI.SKILLS_SUCCESS : AI.SKILLS_EMPTY,
+      skills,
+    );
   } catch (error) {
-    logger.error("suggestSkills error:", error);
-    return errorResponse(res, error.message || "Failed to suggest skills", 500);
+    return sendError(res, error, AI.SKILLS_FAILED, "suggestSkills");
   }
 };
 
 exports.enhanceDescription = async (req, res) => {
   try {
-    const { error, value } = enhanceDescriptionSchema.validate(req.body);
+    const { error, value } = validate(enhanceDescriptionSchema, req.body);
     if (error) return errorResponse(res, error.details[0].message, 400);
 
     const { text } = value;
     const prompt = PROMPTS.ENHANCE(text);
     const result = await generateContent(prompt, {}, false);
-    const enhanced = typeof result === "string" ? result : result?.raw || text;
+    const enhanced = typeof result === "string" ? result : result?.raw;
+    if (!enhanced?.trim()) return errorResponse(res, AI.ENHANCE_FAILED, 502);
 
-    return successResponse(res, "Description enhanced successfully.", {
+    return successResponse(res, AI.ENHANCE_SUCCESS, {
       enhanced: enhanced.trim(),
     });
   } catch (error) {
-    logger.error("enhanceDescription error:", error);
-    return errorResponse(
-      res,
-      error.message || "Failed to enhance description",
-      500,
-    );
+    return sendError(res, error, AI.ENHANCE_FAILED, "enhanceDescription");
   }
 };
 
 exports.suggestSocial = async (req, res) => {
   try {
-    const { error, value } = suggestSocialSchema.validate(req.body);
+    const { error, value } = validate(suggestSocialSchema, req.body);
     if (error) return errorResponse(res, error.details[0].message, 400);
 
     const { jobTitle } = value;
     const prompt = PROMPTS.SOCIAL(jobTitle);
     const parsed = await generateContent(prompt, { jobTitle }, true);
 
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return successResponse(
-        res,
-        "Social URLs suggested successfully.",
-        parsed,
-      );
+    // "raw" means the AI reply could not be read as JSON
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      parsed.raw === undefined
+    ) {
+      return successResponse(res, AI.SOCIAL_SUCCESS, parsed);
     }
 
-    return successResponse(res, "Social URLs suggested (fallback).", {
+    return successResponse(res, AI.SOCIAL_EMPTY, {
       linkedInUrl: "",
       gitHubUrl: "",
       portfolioUrl: "",
@@ -171,18 +175,13 @@ exports.suggestSocial = async (req, res) => {
       leetCodeUrl: "",
     });
   } catch (error) {
-    logger.error("suggestSocial error:", error);
-    return errorResponse(
-      res,
-      error.message || "Failed to suggest social URLs",
-      500,
-    );
+    return sendError(res, error, AI.SOCIAL_FAILED, "suggestSocial");
   }
 };
 
 exports.suggestCertificate = async (req, res) => {
   try {
-    const { error, value } = suggestCertificateSchema.validate(req.body);
+    const { error, value } = validate(suggestCertificateSchema, req.body);
     if (error) return errorResponse(res, error.details[0].message, 400);
 
     const { jobTitle, skills = [] } = value;
@@ -190,20 +189,13 @@ exports.suggestCertificate = async (req, res) => {
     const prompt = PROMPTS.CERTIFICATES(jobTitle, skillList);
     const parsed = await generateContent(prompt, { jobTitle, skillList }, true);
 
-    if (Array.isArray(parsed)) {
-      return successResponse(
-        res,
-        "Certificates suggested successfully.",
-        parsed,
-      );
-    }
-    return successResponse(res, "Certificates suggested (fallback).", []);
-  } catch (error) {
-    logger.error("suggestCertificate error:", error);
-    return errorResponse(
+    const list = Array.isArray(parsed) ? parsed : [];
+    return successResponse(
       res,
-      error.message || "Failed to suggest certificates",
-      500,
+      list.length ? AI.CERTIFICATES_SUCCESS : AI.CERTIFICATES_EMPTY,
+      list,
     );
+  } catch (error) {
+    return sendError(res, error, AI.CERTIFICATES_FAILED, "suggestCertificate");
   }
 };

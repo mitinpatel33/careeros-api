@@ -16,6 +16,6 @@ router.post("/job-titles/custom", createCustomJobTitle);
 router.get("/job-titles/:id/skills", getSkillsForJobTitle);
 router.post("/questions/ai", fetchOrGenerateQuestions);
 router.post("/mock-test/ai", fetchOrGenerateMockTest);
-router.get("/activity/:userId", getRecentActivity);
+router.get("/activity/:userId", protect, getRecentActivity);
 
 module.exports = router;

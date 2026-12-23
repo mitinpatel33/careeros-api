@@ -1,4 +1,5 @@
 const { GoogleGenAI, Type } = require("@google/genai");
+const { MESSAGES } = require("../constants/messages");
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
@@ -55,7 +56,7 @@ async function callModel(model, prompt, responseSchema) {
       }),
       new Promise((_, reject) => {
         timer = setTimeout(
-          () => reject(new Error("AI request timed out")),
+          () => reject(new Error(MESSAGES.AI.TIMEOUT)),
           TIMEOUT_MS,
         );
       }),
@@ -104,7 +105,7 @@ exports.generateSkillsAI = async (ctx) => {
         .filter(Boolean),
     ),
   ];
-  if (!names.length) throw new Error("AI returned no skills");
+  if (!names.length) throw new Error(MESSAGES.AI.NO_SKILLS);
   return names.slice(0, 12);
 };
 
@@ -151,7 +152,7 @@ exports.generateInterviewQuestionsAI = async (
     seen.add(key);
     items.push(q);
   }
-  if (!items.length) throw new Error("AI returned no new questions");
+  if (!items.length) throw new Error(MESSAGES.AI.NO_QUESTIONS);
   return items;
 };
 
@@ -190,6 +191,6 @@ exports.generateMockTestAI = async (ctx, skillName, difficulty) => {
       q.options.length >= 2 &&
       q.options.includes(q.correctAnswer),
   );
-  if (!questions.length) throw new Error("AI returned no usable mock test");
+  if (!questions.length) throw new Error(MESSAGES.AI.NO_MOCK_TEST);
   return { title: isText(raw.title) ? raw.title.trim() : "", questions };
 };

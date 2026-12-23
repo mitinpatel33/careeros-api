@@ -1,5 +1,7 @@
 const { resolveDataSteps, EXTRA_STEPS } = require("../config/profileSteps");
 const F = require("../config/aiFlow");
+const { appError } = require("../utils/appError");
+const { MESSAGES } = require("../constants/messages");
 
 const MON = { month: "short", year: "numeric", timeZone: "UTC" };
 const RE_SAFE_NAME = /[^\p{L}\p{N}._-]+/gu;
@@ -392,9 +394,16 @@ const MIME = {
 exports.FORMATS = Object.keys(MIME);
 
 exports.exportResume = async (format, full, setting) => {
-  const blocks = toBlocks(full, setting);
-  const buffer =
-    format === "pdf" ? await renderPdf(blocks) : await renderDocx(blocks);
+  let blocks;
+  let buffer;
+  try {
+    blocks = toBlocks(full, setting);
+    buffer =
+      format === "pdf" ? await renderPdf(blocks) : await renderDocx(blocks);
+  } catch (error) {
+    console.error(`[exportResume:${format}]`, error);
+    throw appError(MESSAGES.RESUME.EXPORT_FAILED(format), 500);
+  }
   return {
     buffer,
     mime: MIME[format],

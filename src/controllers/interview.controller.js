@@ -12,6 +12,10 @@ const {
   generateInterviewQuestionsAI,
   generateMockTestAI,
 } = require("../services/ai.service");
+const { sendError } = require("../utils/handleError");
+const { MESSAGES } = require("../constants/messages");
+
+const { INTERVIEW, AI, COMMON } = MESSAGES;
 
 const DIFFICULTIES = ["Beginner", "Intermediate", "Advanced"];
 const MOCK_LEVELS = ["Basic", "Intermediate", "Advanced"];
@@ -30,18 +34,6 @@ const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 const httpError = (status, message) =>
   Object.assign(new Error(message), { status });
-const sendError = (res, error) => {
-  const status = error.status || 500;
-  if (status === 500) console.error(error);
-  res.status(status).json({
-    success: false,
-    message:
-      status === 500
-        ? "Something went wrong. Please try again."
-        : error.message,
-  });
-};
-
 const callAI = async (fn) => {
   try {
     return await fn();
@@ -54,12 +46,7 @@ const callAI = async (fn) => {
     const busy =
       [429, 503].includes(error.status) ||
       /timed out/i.test(error.message || "");
-    throw httpError(
-      busy ? 503 : 502,
-      busy
-        ? "AI is busy right now. Please try again in a few seconds."
-        : "AI generation failed. Please try again.",
-    );
+    throw httpError(busy ? 503 : 502, busy ? AI.BUSY : AI.FAILED);
   }
 };
 
@@ -106,7 +93,7 @@ const loadJobContext = async (jobTitleId) => {
     .select("title categoryId")
     .populate({ path: "categoryId", select: "name kind skillLabel" })
     .lean();
-  if (!job) throw httpError(404, "Job title not found");
+  if (!job) throw httpError(404, INTERVIEW.JOB_NOT_FOUND);
   const cat = job.categoryId || {};
   return {
     title: job.title,
@@ -132,7 +119,11 @@ const toPublicTest = (t) => ({
 /* 0. Categories */
 exports.getCategories = async (req, res) => {
   try {
-    res.status(200).json({ success: true, data: await getCategoriesCached() });
+    res.status(200).json({
+      success: true,
+      message: INTERVIEW.CATEGORIES_FETCHED,
+      data: await getCategoriesCached(),
+    });
   } catch (error) {
     sendError(res, error);
   }
@@ -144,7 +135,7 @@ exports.getJobTitlesAndStats = async (req, res) => {
     const search = cleanText(req.query.search);
     const { categoryId } = req.query;
     if (categoryId && !isObjectId(categoryId))
-      throw httpError(400, "categoryId is invalid");
+      throw httpError(400, INTERVIEW.INVALID_CATEGORY);
 
     const query = { isActive: true, isCustom: { $ne: true } };
     if (categoryId) query.categoryId = categoryId;
@@ -159,7 +150,12 @@ exports.getJobTitlesAndStats = async (req, res) => {
       getStats(),
     ]);
 
-    res.status(200).json({ success: true, stats, data });
+    res.status(200).json({
+      success: true,
+      message: INTERVIEW.JOB_TITLES_FETCHED,
+      stats,
+      data,
+    });
   } catch (error) {
     sendError(res, error);
   }
@@ -169,9 +165,9 @@ exports.getJobTitlesAndStats = async (req, res) => {
 exports.createCustomJobTitle = async (req, res) => {
   try {
     const title = cleanText(req.body?.title, 80);
-    if (title.length < 2) throw httpError(400, "Please enter a valid title");
+    if (title.length < 2) throw httpError(400, INTERVIEW.INVALID_TITLE);
     const slug = slugify(title);
-    if (!slug) throw httpError(400, "Please enter a valid title");
+    if (!slug) throw httpError(400, INTERVIEW.INVALID_TITLE);
 
     const job = await JobTitle.findOneAndUpdate(
       { slug },
@@ -191,6 +187,7 @@ exports.createCustomJobTitle = async (req, res) => {
 
     res.status(201).json({
       success: true,
+      message: INTERVIEW.JOB_TITLE_SAVED,
       data: {
         _id: job._id,
         title: job.title,
@@ -207,14 +204,18 @@ exports.createCustomJobTitle = async (req, res) => {
 exports.getSkillsForJobTitle = async (req, res) => {
   try {
     const { id } = req.params;
-    if (!isObjectId(id)) throw httpError(400, "Invalid job title id");
+    if (!isObjectId(id)) throw httpError(400, INTERVIEW.INVALID_JOB_ID);
 
     const cached = await JobTitleSkill.find({ jobTitleId: id })
       .select("name")
       .sort({ order: 1, _id: 1 })
       .lean();
     if (cached.length)
-      return res.status(200).json({ success: true, data: cached });
+      return res.status(200).json({
+        success: true,
+        message: INTERVIEW.SKILLS_FETCHED,
+        data: cached,
+      });
 
     const data = await once(`s:${id}`, async () => {
       const ctx = await loadJobContext(id);
@@ -231,7 +232,9 @@ exports.getSkillsForJobTitle = async (req, res) => {
         .lean();
     });
 
-    res.status(200).json({ success: true, data });
+    res
+      .status(200)
+      .json({ success: true, message: INTERVIEW.SKILLS_FETCHED, data });
   } catch (error) {
     sendError(res, error);
   }
@@ -249,19 +252,19 @@ exports.fetchOrGenerateQuestions = async (req, res) => {
     const skill = cleanText(skillName);
 
     if (!isObjectId(jobTitleId))
-      throw httpError(400, "A valid jobTitleId is required");
-    if (!skill) throw httpError(400, "skillName is required");
+      throw httpError(400, INTERVIEW.JOB_ID_REQUIRED);
+    if (!skill) throw httpError(400, INTERVIEW.SKILL_REQUIRED);
     if (!DIFFICULTIES.includes(difficulty))
       throw httpError(
         400,
-        `difficulty must be one of: ${DIFFICULTIES.join(", ")}`,
+        INTERVIEW.INVALID_DIFFICULTY(DIFFICULTIES.join(", ")),
       );
     if (
       !Array.isArray(excludeIds) ||
       excludeIds.length > MAX_EXCLUDE ||
       !excludeIds.every(isObjectId)
     )
-      throw httpError(400, "excludeIds is invalid");
+      throw httpError(400, INTERVIEW.INVALID_EXCLUDE);
 
     const filter = { jobTitleId, skillName: skill, difficulty };
     const nextUnseen = () =>
@@ -305,14 +308,14 @@ exports.fetchOrGenerateQuestions = async (req, res) => {
       });
 
       fresh = await nextUnseen();
-      if (!fresh.length)
-        throw httpError(
-          503,
-          "Couldn't find new questions right now. Please try again.",
-        );
+      if (!fresh.length) throw httpError(503, INTERVIEW.NO_NEW_QUESTIONS);
     }
 
-    res.status(200).json({ success: true, data: fresh });
+    res.status(200).json({
+      success: true,
+      message: INTERVIEW.QUESTIONS_FETCHED,
+      data: fresh,
+    });
   } catch (error) {
     sendError(res, error);
   }
@@ -321,23 +324,17 @@ exports.fetchOrGenerateQuestions = async (req, res) => {
 /* 3. Fetch or generate mock test */
 exports.fetchOrGenerateMockTest = async (req, res) => {
   try {
-    const {
-      userId,
-      jobTitleId,
-      skillName,
-      difficulty = "Basic",
-    } = req.body ?? {};
+    const userId = req.user?._id; // from the login token only
+    const { jobTitleId, skillName, difficulty = "Basic" } = req.body ?? {};
     const skill = cleanText(skillName);
 
     if (!isObjectId(jobTitleId))
-      throw httpError(400, "A valid jobTitleId is required");
+      throw httpError(400, INTERVIEW.JOB_ID_REQUIRED);
     if (!MOCK_LEVELS.includes(difficulty))
       throw httpError(
         400,
-        `difficulty must be one of: ${MOCK_LEVELS.join(", ")}`,
+        INTERVIEW.INVALID_DIFFICULTY(MOCK_LEVELS.join(", ")),
       );
-    if (userId !== undefined && !isObjectId(userId))
-      throw httpError(400, "userId is invalid");
 
     const filter = { jobTitleId, skillName: skill || null, difficulty };
     let mockTest = await MockTest.findOne(filter).lean();
@@ -374,7 +371,11 @@ exports.fetchOrGenerateMockTest = async (req, res) => {
       }).catch((err) => console.error("Activity log failed:", err.message));
     }
 
-    res.status(200).json({ success: true, data: toPublicTest(mockTest) });
+    res.status(200).json({
+      success: true,
+      message: INTERVIEW.MOCK_TEST_FETCHED,
+      data: toPublicTest(mockTest),
+    });
   } catch (error) {
     sendError(res, error);
   }
@@ -383,8 +384,11 @@ exports.fetchOrGenerateMockTest = async (req, res) => {
 /* 4. Recent activity */
 exports.getRecentActivity = async (req, res) => {
   try {
-    const { userId } = req.params;
-    if (!isObjectId(userId)) throw httpError(400, "userId is invalid");
+    const userId = req.user?._id;
+    if (!userId) throw httpError(401, COMMON.UNAUTHORIZED);
+    // the old /:userId route keeps working, but only for your own id
+    if (req.params.userId && req.params.userId !== String(userId))
+      throw httpError(403, COMMON.FORBIDDEN);
 
     const data = await CandidateActivity.find({ userId })
       .select("activityType title category score status createdAt")
@@ -392,7 +396,9 @@ exports.getRecentActivity = async (req, res) => {
       .limit(5)
       .lean();
 
-    res.status(200).json({ success: true, data });
+    res
+      .status(200)
+      .json({ success: true, message: INTERVIEW.ACTIVITY_FETCHED, data });
   } catch (error) {
     sendError(res, error);
   }

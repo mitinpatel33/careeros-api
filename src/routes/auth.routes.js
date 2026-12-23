@@ -41,7 +41,7 @@ const router = express.Router();
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-router.post("/signup", signup);
+router.post("/signup", security.authLimiter, signup);
 
 /**
  * @swagger
@@ -76,7 +76,7 @@ router.post("/signup", signup);
  *             schema:
  *               $ref: '#/components/schemas/Error'
  */
-router.post("/login", login);
+router.post("/login",security.authLimiter, login);
 
 /**
  * @swagger

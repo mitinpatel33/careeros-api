@@ -46,6 +46,8 @@ app.use(async (req, res, next) => {
   }
 });
 
+app.use(security.securityHeaders, security.corsGuard, security.apiLimiter);
+
 // Configure CORS for dynamic environments (Local + Vercel Preview/Prod)
 const allowedOrigins = [
   "http://localhost:5173",
@@ -93,9 +95,10 @@ app.post(
 );
 
 app.use(compression());
-app.use(express.json({ limit: "10mb" }));
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 app.use(cookieParser());
+app.use(security.blockOperators);
 
 // Logging middleware
 app.use(httpLogger);
